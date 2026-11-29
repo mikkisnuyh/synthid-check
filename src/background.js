@@ -30,10 +30,18 @@ const Pending = {
     }
     return DiskPending.get(tabId);
   },
+  // Same contract as DiskPending.update: `patch` may be a function (record) => patch,
+  // applied atomically; expired records are dropped, not revived.
   async update(tabId, patch) {
     const rec = memoryPending.get(tabId);
     if (!rec) return DiskPending.update(tabId, patch);
-    const updated = { ...rec, ...patch, tabId };
+    if (Date.now() - rec.createdAt > DiskPending.TTL_MS) {
+      memoryPending.delete(tabId);
+      return null;
+    }
+    const p = typeof patch === "function" ? patch(rec) : patch;
+    if (p == null) return rec;
+    const updated = { ...rec, ...p, tabId };
     memoryPending.set(tabId, updated);
     return updated;
   },
@@ -86,6 +94,8 @@ const TEXT = {
     "Turn it back on in its settings: click the SynthID Check button in the toolbar, then Settings.",
 };
 const SYNTHID_ORIGIN_PATTERN = "https://synthid.com/*";
+// Banner owner for background notices (see src/content/banner.js).
+const NOTICE_OWNER = "notice";
 
 class Notice extends Error {
   constructor(message, state = "error") {
@@ -105,23 +115,34 @@ class NetworkError extends Error {}
 
 const siteAccess = { all: false };
 
+// Every write bumps the token, and a getAll() answer only applies if nothing was
+// written since it was asked: overlapping refreshes can resolve out of order, and
+// a refresh started before a grant must not undo it.
+let accessToken = 0;
+
+function setSiteAccess(all) {
+  accessToken++;
+  siteAccess.all = all;
+}
+
 function hasAllSites(origins) {
   return (origins || []).some((o) => o === ALL_SITES || o === "*://*/*");
 }
 
 function refreshSiteAccess() {
+  const token = ++accessToken;
   return browser.permissions.getAll().then((perms) => {
-    siteAccess.all = hasAllSites(perms.origins);
+    if (token === accessToken) siteAccess.all = hasAllSites(perms.origins);
   }, (e) => console.warn("SynthID Check: permissions.getAll failed", e));
 }
 
 refreshSiteAccess();
 browser.permissions.onAdded.addListener((perms) => {
-  if (hasAllSites(perms && perms.origins)) siteAccess.all = true;
+  if (hasAllSites(perms && perms.origins)) setSiteAccess(true);
   refreshSiteAccess();
 });
 browser.permissions.onRemoved.addListener((perms) => {
-  if (hasAllSites(perms && perms.origins)) siteAccess.all = false;
+  if (hasAllSites(perms && perms.origins)) setSiteAccess(false);
   refreshSiteAccess();
 });
 
@@ -134,7 +155,7 @@ function requestSiteAccess() {
   try {
     return browser.permissions.request({ origins: [ALL_SITES] }).then(
       (granted) => {
-        if (granted) siteAccess.all = true;
+        if (granted) setSiteAccess(true);
         return Boolean(granted);
       },
       (e) => {
@@ -205,9 +226,10 @@ async function showNotice(tabId, notice) {
       target: { tabId },
       injectImmediately: true,
       func: (n) => {
-        SynthIDBanner.show(n);
+        globalThis.SynthIDBanner.show(n);
       },
-      args: [{ title: TEXT.title, actions: [], ...notice }],
+      // Owned by "notice", so it can't hide or answer for synthid.com's own banner.
+      args: [{ title: TEXT.title, actions: [], ...notice, owner: NOTICE_OWNER }],
     });
   } catch (e) {
     console.warn("SynthID Check:", notice.message, e);
@@ -219,9 +241,13 @@ async function hideBanner(tabId) {
     await browser.scripting.executeScript({
       target: { tabId },
       injectImmediately: true,
-      func: () => {
-        if (typeof globalThis.SynthIDBanner?.hide === "function") SynthIDBanner.hide();
+      func: (owner) => {
+        // A page element named "SynthIDBanner" (window named property, maybe from
+        // another realm) is not the banner: require a plain object.
+        const b = globalThis.SynthIDBanner;
+        if (Object.prototype.toString.call(b) === "[object Object]" && typeof b.hide === "function") b.hide(owner);
       },
+      args: [NOTICE_OWNER],
     });
   } catch {
     // Nothing to hide.
@@ -368,10 +394,11 @@ async function onFindMedia(info, tab, access = Promise.resolve(true)) {
       func: (targetId) => {
         // Firefox knows the clicked element; in Chrome, context-target.js remembers it.
         const canGet = typeof browser.menus?.getTargetElement === "function";
-        const canTake = typeof globalThis.SynthIDContextTarget?.take === "function";
+        const ct = globalThis.SynthIDContextTarget;
+        const canTake = Object.prototype.toString.call(ct) === "[object Object]" && typeof ct.take === "function";
         // Chrome keeps manifest content scripts out of pages whose site access is "On click".
         if (!canGet && !canTake) return { noTarget: true };
-        const el = canGet ? (targetId != null ? browser.menus.getTargetElement(targetId) : null) : SynthIDContextTarget.take();
+        const el = canGet ? (targetId != null ? browser.menus.getTargetElement(targetId) : null) : ct.take();
         const m = el ? SynthIDResolve.fromElement(el) : null;
         return m ? { kind: m.kind, url: m.url, isBlob: m.isBlob, isMediaSource: m.isMediaSource } : null;
       },
@@ -467,8 +494,12 @@ function syncDropZone(refresh = false) {
       } else if (refresh) {
         await browser.scripting.updateContentScripts([DROP_ZONE_SCRIPT]);
       }
+      return true;
     })
-    .catch((e) => console.warn("SynthID Check: updating the drop zone failed", e));
+    .catch((e) => {
+      console.warn("SynthID Check: updating the drop zone failed", e);
+      return false;
+    });
   return dropZoneSync;
 }
 
@@ -480,12 +511,22 @@ browser.storage.onChanged.addListener((changes, area) => {
 // ---------------------------------------------------------------------------
 // Getting the file
 
+// The latest check in each tab owns that tab's notice: an older, overlapping check
+// must not show "working" over, hide, or replace the newer one's notice.
+// Generations come from one global counter, so a finished tab's entry can be
+// dropped without a later check ever reusing an older check's number.
+const acquireGens = new Map();
+let acquireSeq = 0;
+
 async function acquire(media, ctx) {
   const tabId = ctx.tab.id;
+  const gen = ++acquireSeq;
+  acquireGens.set(tabId, gen);
+  const current = () => acquireGens.get(tabId) === gen;
   let finished = false;
   let workingShown = false;
   const timer = setTimeout(() => {
-    if (finished) return;
+    if (finished || !current()) return;
     workingShown = true;
     notify(tabId, { state: "working", message: TEXT.working });
   }, WORKING_NOTICE_DELAY_MS);
@@ -495,10 +536,12 @@ async function acquire(media, ctx) {
     const checked = validate(file, media.url);
     await openSynthId(checked, sourceUrlFor(media, ctx), ctx.tab);
     finished = true;
-    if (workingShown) hideNotice(tabId);
+    if (workingShown && current()) hideNotice(tabId);
   } catch (e) {
     finished = true;
-    if (e instanceof Notice) {
+    if (!current()) {
+      console.warn("SynthID Check: superseded check failed", e);
+    } else if (e instanceof Notice) {
       notify(tabId, { state: e.state, message: e.message });
     } else {
       console.error("SynthID Check:", e);
@@ -506,6 +549,7 @@ async function acquire(media, ctx) {
     }
   } finally {
     clearTimeout(timer);
+    if (current()) acquireGens.delete(tabId);
   }
 }
 
@@ -518,6 +562,14 @@ async function getFile(media, ctx) {
   if (media.isMediaSource) throw new Notice(TEXT.streaming, "warn");
 
   if (/^data:/i.test(url)) {
+    // Count before decoding, so an oversized URL never gets a second, decoded copy.
+    let size = 0;
+    try {
+      size = Media.dataUrlByteLength(url);
+    } catch {
+      throw new Notice(TEXT.badDataUrl);
+    }
+    if (size > Media.MAX_BYTES) throw new Notice(TEXT.tooLarge(Media.MAX_BYTES / 1048576));
     try {
       const blob = Media.dataUrlToBlob(url);
       return { blob, type: blob.type, url };
@@ -538,16 +590,6 @@ async function getFile(media, ctx) {
       granted = false;
     }
   }
-  if (granted) {
-    try {
-      return await fetchInBackground(url);
-    } catch (e) {
-      // E.g. a redirect to a host we have no permission for. Fall back once.
-      if (!(e instanceof NetworkError)) throw e;
-      console.warn("SynthID Check: background fetch failed, trying the fallback", e);
-    }
-  }
-
   // activeTab covers the page's own origin, so fetch from inside the page.
   // The media may belong to the top-level page while the click was in a cross-origin frame.
   const fetchFrameId = sameOrigin(url, ctx.frameUrl)
@@ -555,11 +597,38 @@ async function getFile(media, ctx) {
     : ctx.pageUrl && sameOrigin(url, ctx.pageUrl)
       ? 0
       : null;
-  if (fetchFrameId !== null) {
-    const result = await fetchInFrame(url, ctx, fetchFrameId).catch((e) => {
+  const fromPage = async () => {
+    if (fetchFrameId === null) return null;
+    return fetchInFrame(url, ctx, fetchFrameId).catch((e) => {
+      // A definite answer from the page (an HTTP error, too large) stands.
+      if (e instanceof Notice) throw e;
       console.warn("SynthID Check: in-page fetch unavailable", e);
       return null;
     });
+  };
+
+  // Firefox runs the background in the normal (non-private) context, so its fetch
+  // would send the normal window's cookies and fill its cache with a private
+  // window's media. Ask the private page itself first, and fetch anything else
+  // without cookies or cache. (Chrome's incognito tabs get their own background.)
+  const isolate = Boolean(ctx.tab.incognito) && !BYTES_FROM_PAGES;
+  if (isolate) {
+    const result = await fromPage();
+    if (result) return result;
+  }
+
+  if (granted) {
+    try {
+      return await fetchInBackground(url, isolate ? { credentials: "omit", cache: "no-store" } : undefined);
+    } catch (e) {
+      // E.g. a redirect to a host we have no permission for. Fall back once.
+      if (!(e instanceof NetworkError)) throw e;
+      console.warn("SynthID Check: background fetch failed, trying the fallback", e);
+    }
+  }
+
+  if (!isolate) {
+    const result = await fromPage();
     if (result) return result;
   }
 
@@ -567,12 +636,12 @@ async function getFile(media, ctx) {
   throw new Notice(TEXT.siteAccess, "warn");
 }
 
-async function fetchInBackground(url) {
+async function fetchInBackground(url, init = { credentials: "include", cache: "force-cache" }) {
   const tooLarge = () => new Notice(TEXT.tooLarge(Media.MAX_BYTES / 1048576));
   const controller = new AbortController();
   let res;
   try {
-    res = await fetch(url, { credentials: "include", cache: "force-cache", signal: controller.signal });
+    res = await fetch(url, { ...init, signal: controller.signal });
   } catch {
     throw new NetworkError("fetch failed");
   }
@@ -619,7 +688,27 @@ async function fetchInFrame(url, ctx, frameId = ctx.frameId) {
         const r = await fetch(u, { credentials: "include", cache: "force-cache" });
         if (!r.ok) return { ok: false, status: r.status };
         if (Number(r.headers.get("content-length")) > max) return { ok: false, tooLarge: true };
-        const blob = await r.blob();
+        let blob;
+        if (r.body) {
+          // No (or a lying) content-length: count bytes and stop past the cap,
+          // rather than buffering an endless response in the page.
+          const reader = r.body.getReader();
+          const chunks = [];
+          let total = 0;
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            total += value.byteLength;
+            if (total > max) {
+              reader.cancel().catch(() => {});
+              return { ok: false, tooLarge: true };
+            }
+            chunks.push(value);
+          }
+          blob = new Blob(chunks, { type: r.headers.get("content-type") || "" });
+        } else {
+          blob = await r.blob();
+        }
         return { ok: true, blob: bytes ? await blob.arrayBuffer() : blob, type: blob.type, url: r.url };
       } catch (e) {
         return { ok: false, status: "network error" };
@@ -688,6 +777,12 @@ function validate(file, mediaUrl) {
 // getPending waits for this so a fast-loading tab can't read before put().
 let openInFlight = Promise.resolve();
 
+// synthid.com tabs between tabs.create() and the end of their Pending.put(). A tab
+// closed in that window has its onRemoved cleanup run before the record exists,
+// which would leave the file (possibly hundreds of MB) orphaned in storage.
+const openingTabs = new Set();
+const closedWhileOpening = new Set();
+
 // Opens a tab next to the source tab. openerTabId can throw when the source
 // tab is in another window, so fall back to a plain tab in the same window.
 async function createTabNear(sourceTab, props) {
@@ -720,26 +815,46 @@ function openSynthId(file, sourceUrl, sourceTab) {
       url: SYNTHID_URL,
       active: settings.openInForeground !== false,
     });
-    await Pending.put(
-      {
-        tabId: newTab.id,
-        blob: file.blob,
-        name: file.name,
-        type: file.type,
-        sourceUrl,
-        createdAt: Date.now(),
-        autoAttach: true,
-        attachedAt: null,
-        signInSeen: false,
-      },
-      Boolean(sourceTab.incognito || newTab.incognito),
-    );
+    openingTabs.add(newTab.id);
+    try {
+      await putPending(newTab, file, sourceUrl, sourceTab);
+    } finally {
+      openingTabs.delete(newTab.id);
+    }
+    if (closedWhileOpening.delete(newTab.id) || !(await tabExists(newTab.id))) {
+      await Pending.remove(newTab.id).catch(() => {});
+    }
   })();
   // Chain rather than replace: with overlapping checks, a tab must wait for its
   // own put() too, not just the most recent one.
   const settled = run.catch(() => {});
   openInFlight = Promise.all([openInFlight, settled]).then(() => {});
   return run;
+}
+
+async function tabExists(tabId) {
+  try {
+    return Boolean(await browser.tabs.get(tabId));
+  } catch {
+    return false;
+  }
+}
+
+function putPending(newTab, file, sourceUrl, sourceTab) {
+  return Pending.put(
+    {
+      tabId: newTab.id,
+      blob: file.blob,
+      name: file.name,
+      type: file.type,
+      sourceUrl,
+      createdAt: Date.now(),
+      autoAttach: true,
+      attachedAt: null,
+      signInSeen: false,
+    },
+    Boolean(sourceTab.incognito || newTab.incognito),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -769,14 +884,12 @@ async function onGetPending(tabId) {
 }
 
 async function onAttached(tabId, signInRequired) {
-  const rec = await Pending.get(tabId);
-  if (rec) {
-    await Pending.update(tabId, {
-      attachedAt: Date.now(),
-      signInSeen: Boolean(rec.signInSeen || signInRequired),
-      autoAttach: Boolean(signInRequired),
-    });
-  }
+  // One read-modify-write, so signInSeen can't be computed from a stale read.
+  await Pending.update(tabId, (rec) => ({
+    attachedAt: Date.now(),
+    signInSeen: Boolean(rec.signInSeen || signInRequired),
+    autoAttach: Boolean(signInRequired),
+  }));
   return { ok: true };
 }
 
@@ -830,7 +943,7 @@ browser.runtime.onMessage.addListener((msg, sender) => {
     // storage.onChanged doesn't wake a suspended event page.
     case "synthid:syncDropZone":
       if (!isFromPopup(sender)) return Promise.resolve({ ok: false });
-      return syncDropZone().then(() => ({ ok: true }));
+      return syncDropZone().then((ok) => ({ ok }));
 
     case "synthid:startPicker":
       if (!isFromPopup(sender)) return Promise.resolve({ ok: false });
@@ -846,6 +959,8 @@ browser.runtime.onMessage.addListener((msg, sender) => {
 
 browser.tabs.onRemoved.addListener((tabId) => {
   noticeQueues.delete(tabId);
+  acquireGens.delete(tabId);
+  if (openingTabs.has(tabId)) closedWhileOpening.add(tabId);
   Pending.remove(tabId).catch(() => {});
 });
 

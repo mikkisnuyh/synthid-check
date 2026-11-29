@@ -35,7 +35,10 @@
   let commands = [];
   let recording = null; // name of the command being recorded
   let saving = false; // a recorded shortcut is being saved
+  let recordGen = 0; // bumped on every start/stop, so a late save can't act on a newer recording
   let renderToken = 0;
+  let settingsToken = 0;
+  let accessToken = 0;
 
   function showError(e) {
     error.textContent = e ? String(e && e.message ? e.message : e) : "";
@@ -61,7 +64,9 @@
   }
 
   async function loadSettings() {
-    applySettings(await browser.storage.sync.get(DEFAULTS));
+    const token = ++settingsToken;
+    const s = await browser.storage.sync.get(DEFAULTS);
+    if (token === settingsToken) applySettings(s);
   }
 
   foreground.addEventListener("change", () => {
@@ -73,6 +78,9 @@
     browser.storage.sync
       .set({ dropZone: dropZone.checked })
       .then(() => browser.runtime.sendMessage({ type: "synthid:syncDropZone" }))
+      .then((reply) => {
+        if (!reply || !reply.ok) showError("Couldn't update the drop zone. Try again.");
+      })
       .catch(showError);
   });
 
@@ -194,6 +202,7 @@
   }
 
   function startRecording(name) {
+    recordGen++;
     recording = name;
     setShortcutStatus("");
     document.addEventListener("keydown", onRecordKey, true);
@@ -203,6 +212,7 @@
 
   function stopRecording(keepStatus, deferRender) {
     if (recording === null) return;
+    recordGen++;
     recording = null;
     saving = false;
     document.removeEventListener("keydown", onRecordKey, true);
@@ -210,7 +220,19 @@
     if (!keepStatus) setShortcutStatus("");
     if (deferRender) {
       // Re-rendering now would remove the button being pressed before its click fires.
-      window.addEventListener("pointerup", () => setTimeout(renderShortcuts, 0), { once: true, capture: true });
+      // A press can also end without pointerup (pointercancel, or focus leaving the
+      // popup), so whichever comes first re-renders; the row must not stay "recording".
+      // (Only the window's own blur: a button's blur also fires mid-press.)
+      const done = (e) => {
+        if (e.type === "blur" && e.target !== window) return;
+        window.removeEventListener("pointerup", done, true);
+        window.removeEventListener("pointercancel", done, true);
+        window.removeEventListener("blur", done);
+        setTimeout(renderShortcuts, 0);
+      };
+      window.addEventListener("pointerup", done, true);
+      window.addEventListener("pointercancel", done, true);
+      window.addEventListener("blur", done);
     } else {
       renderShortcuts();
     }
@@ -275,16 +297,19 @@
       return;
     }
     const name = recording;
+    const gen = recordGen;
     saving = true;
     // commands.update throws synchronously for a value its schema rejects.
     Promise.resolve()
       .then(() => browser.commands.update({ name, shortcut: result.shortcut }))
       .then(
         () => {
-          stopRecording();
+          // Cancelled (or another recording started) meanwhile: leave that one alone.
+          if (gen === recordGen) stopRecording();
           refreshCommands().catch(showError);
         },
         (err) => {
+          if (gen !== recordGen) return;
           saving = false;
           setShortcutStatus((err && err.message ? err.message : String(err)) + " Esc cancels.", true);
         },
@@ -301,11 +326,14 @@
   });
 
   // Website access. Granted at install; Firefox lets users revoke it, so offer a way back.
-  async function render() {
+  // Grants and revocations can fire back to back; only the newest answer is shown.
+  async function renderAccess() {
+    const token = ++accessToken;
     const [hasAll, hasSynthid] = await Promise.all([
       browser.permissions.contains(ALL),
       browser.permissions.contains(SYNTHID),
     ]);
+    if (token !== accessToken) return;
     // Shown only when something is missing.
     accessBlock.hidden = hasAll && hasSynthid;
     accessStatus.textContent = !hasAll
@@ -316,11 +344,11 @@
   restore.addEventListener("click", () => {
     showError(null);
     // permissions.request() must be called directly from the click.
-    browser.permissions.request(ALL).then(render, showError);
+    browser.permissions.request(ALL).then(() => renderAccess(), showError).catch(showError);
   });
 
-  browser.permissions.onAdded.addListener(() => render().catch(showError));
-  browser.permissions.onRemoved.addListener(() => render().catch(showError));
+  browser.permissions.onAdded.addListener(() => renderAccess().catch(showError));
+  browser.permissions.onRemoved.addListener(() => renderAccess().catch(showError));
 
   browser.runtime
     .getPlatformInfo()
@@ -328,7 +356,7 @@
     .then(() => refreshCommands())
     .catch(showError);
   loadSettings().catch(showError);
-  render().catch(showError);
+  renderAccess().catch(showError);
 
   // Used by popup.js, which switches between the main and the settings view.
   window.SettingsView = {
@@ -338,7 +366,7 @@
     refresh() {
       loadSettings().catch(showError);
       refreshCommands().catch(showError);
-      render().catch(showError);
+      renderAccess().catch(showError);
     },
   };
 })();

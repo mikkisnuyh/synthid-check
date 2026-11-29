@@ -4,7 +4,10 @@
  * right-click in this frame was on, so "Find media under the cursor" can start from it.
  * It keeps a weak reference, reads nothing from the page and sends nothing. */
 (function () {
-  if (typeof globalThis.SynthIDContextTarget?.take === "function") return;
+  // Only our own plain object counts: a page element named "SynthIDContextTarget" (window named
+  // property) is not ours, and instanceof fails across realms.
+  const existing = globalThis.SynthIDContextTarget;
+  if (Object.prototype.toString.call(existing) === "[object Object]" && typeof existing.take === "function") return;
 
   let last = null;
 
