@@ -22,7 +22,7 @@
     const outline = document.createElementNS(HTML_NS, "div");
     outline.setAttribute("data-synthid-picker", "outline");
     outline.style.cssText =
-      "position:fixed;pointer-events:none;display:none;box-sizing:border-box;margin:0;padding:0;" +
+      "position:fixed;left:0;top:0;pointer-events:none;display:none;box-sizing:border-box;margin:0;padding:0;" +
       "z-index:2147483647;border:2px solid " + accent + ";border-radius:2px;" +
       "background:" + (dark ? "rgba(138,180,248,0.18)" : "rgba(26,115,232,0.15)") + ";" +
       "box-shadow:0 0 0 1px " + (dark ? "rgba(0,0,0,0.6)" : "rgba(255,255,255,0.8)") + ";";
@@ -42,8 +42,14 @@
     root.appendChild(outline);
     root.appendChild(hint);
 
+    // Skip style writes when nothing changed (mousemove fires very often).
+    let shown = false;
+    let lastKey = "";
+
     function hideOutline() {
+      if (!shown) return;
       outline.style.display = "none";
+      shown = false;
     }
 
     function onMove(e) {
@@ -55,11 +61,19 @@
       if (!el) return hideOutline();
       const r = el.getBoundingClientRect();
       if (!r.width && !r.height) return hideOutline();
-      outline.style.display = "block";
-      outline.style.left = r.left + "px";
-      outline.style.top = r.top + "px";
-      outline.style.width = r.width + "px";
-      outline.style.height = r.height + "px";
+      const key = r.left + "," + r.top + "," + r.width + "," + r.height;
+      if (shown && key === lastKey) return;
+      if (key !== lastKey) {
+        // A transform moves the outline without triggering layout.
+        outline.style.transform = `translate3d(${r.left}px,${r.top}px,0)`;
+        outline.style.width = r.width + "px";
+        outline.style.height = r.height + "px";
+        lastKey = key;
+      }
+      if (!shown) {
+        outline.style.display = "block";
+        shown = true;
+      }
     }
 
     function swallow(e) {

@@ -85,6 +85,9 @@
   // notices. Each owner has its own handler, so one never hides or acts for the other.
   let owner = null;
   const handlers = new Map();
+  // What the visible banner shows (owner included), so showing the same banner again doesn't
+  // rebuild it.
+  let shownSig = null;
 
   const ownerKey = (o) => (typeof o === "string" ? o : null);
   const el = (tag) => document.createElementNS(HTML_NS, tag);
@@ -103,6 +106,7 @@
     if (host && host.isConnected && els) return els;
     const parent = document.documentElement || document.body;
     if (!parent) return null;
+    shownSig = null;
     host = el("synthid-check-banner");
     const root = host.attachShadow({ mode: "closed" });
 
@@ -154,20 +158,28 @@
     const e = ensure();
     if (!e) return;
     const shownOwner = ownerKey(o.owner);
-    owner = shownOwner;
     const state = STATES.includes(o.state) ? o.state : "info";
+    const title = o.title ? String(o.title) : "";
+    const message = o.message ? String(o.message) : "";
+    const actions = (Array.isArray(o.actions) ? o.actions : [])
+      .filter((a) => a && a.id)
+      .map((a) => ({ id: String(a.id), label: String(a.label || a.id), primary: !!a.primary }));
+    // An identical banner from the same owner is already visible: no DOM changes.
+    const sig = JSON.stringify([shownOwner, state, title, message, actions]);
+    if (!e.box.hidden && sig === shownSig) return;
+    shownSig = sig;
+    owner = shownOwner;
     e.box.setAttribute("data-state", state);
-    e.titleText.textContent = o.title ? String(o.title) : "";
-    e.title.style.display = o.title ? "" : "none";
-    e.msg.textContent = o.message ? String(o.message) : "";
+    e.titleText.textContent = title;
+    e.title.style.display = title ? "" : "none";
+    e.msg.textContent = message;
     e.actions.textContent = "";
-    for (const a of Array.isArray(o.actions) ? o.actions : []) {
-      if (!a || !a.id) continue;
+    for (const a of actions) {
       const b = el("button");
       b.type = "button";
-      b.textContent = String(a.label || a.id);
+      b.textContent = a.label;
       if (a.primary) b.className = "primary";
-      b.addEventListener("click", () => fire(shownOwner, String(a.id)));
+      b.addEventListener("click", () => fire(shownOwner, a.id));
       e.actions.appendChild(b);
     }
     e.box.hidden = false;
@@ -177,6 +189,7 @@
   function hide(o) {
     if (o !== undefined && ownerKey(o) !== owner) return;
     if (els) els.box.hidden = true;
+    shownSig = null;
   }
 
   function onAction(fn, o = null) {

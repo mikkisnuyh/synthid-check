@@ -28,6 +28,7 @@
   const MAX_BLOB_BYTES = 200 * 1024 * 1024;
   const OVERLAY_SELECTOR = "[data-synthid-picker]";
   const SVG_NS = "http://www.w3.org/2000/svg";
+  const MEDIA_TAGS = new Set(["img", "picture", "video", "audio", "source"]);
 
   function isOverlay(el) {
     try {
@@ -100,10 +101,13 @@
   }
 
   function mediaFromElement(el) {
-    if (!el || el.nodeType !== 1 || isOverlay(el)) return null;
+    if (el?.nodeType !== 1) return null;
     const tag = el.localName;
-    if (el.namespaceURI === SVG_NS) {
-      if (tag !== "image") return null;
+    const svg = el.namespaceURI === SVG_NS;
+    // Cheap tag check first: isOverlay() walks up the tree with closest().
+    if (svg ? tag !== "image" : !MEDIA_TAGS.has(tag)) return null;
+    if (isOverlay(el)) return null;
+    if (svg) {
       const raw = el.getAttribute("href") || el.getAttribute("xlink:href");
       return build(el, "image", raw);
     }
@@ -130,7 +134,7 @@
   const URL_RE = /url\(\s*(?:"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^)]*?))\s*\)/i;
 
   function parseBackgroundUrl(value) {
-    if (!value || value === "none") return "";
+    if (!value || value === "none" || !value.includes("url(")) return "";
     const m = URL_RE.exec(value);
     if (!m) return "";
     const raw = m[1] !== undefined ? m[1] : m[2] !== undefined ? m[2] : m[3];
@@ -235,12 +239,35 @@
     return fromStack(stackAt(x, y), null);
   }
 
+  function isLoadedImage(el, url) {
+    return (
+      el.localName === "img" &&
+      (el.currentSrc === url || el.src === url) &&
+      el.complete &&
+      el.naturalWidth > 0 &&
+      !isOverlay(el)
+    );
+  }
+
   // A loaded <img> showing this URL, searching open shadow roots too.
   function loadedImageFor(url) {
     const doc = globalThis.document;
     if (!doc) return null;
+    // Light DOM first (no full-tree walk); only then look for shadow roots.
+    try {
+      for (const el of doc.images || doc.querySelectorAll("img")) {
+        if (isLoadedImage(el, url)) return el;
+      }
+    } catch (e) {}
     const roots = [doc];
     for (let i = 0; i < roots.length && i < 500; i++) {
+      if (i > 0) {
+        try {
+          for (const el of roots[i].querySelectorAll("img")) {
+            if (isLoadedImage(el, url)) return el;
+          }
+        } catch (e) {}
+      }
       let nodes;
       try {
         nodes = roots[i].querySelectorAll("*");
@@ -249,15 +276,6 @@
       }
       for (const el of nodes) {
         if (el.shadowRoot) roots.push(el.shadowRoot);
-        if (
-          el.localName === "img" &&
-          (el.currentSrc === url || el.src === url) &&
-          el.complete &&
-          el.naturalWidth > 0 &&
-          !isOverlay(el)
-        ) {
-          return el;
-        }
       }
     }
     return null;
@@ -285,6 +303,8 @@
     let error;
     try {
       const res = await fetch(url);
+      // Skip downloading a blob that is known to be too large.
+      if (Number(res.headers?.get("content-length")) > MAX_BLOB_BYTES) return { ok: false, error: "too large" };
       const blob = await res.blob();
       if (blob.size > MAX_BLOB_BYTES) return { ok: false, error: "too large" };
       return { ok: true, blob, type: blob.type };
