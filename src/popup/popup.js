@@ -104,7 +104,7 @@ function scheduleDeferredPatch(name) {
     unbind(); clearTimeout(fallback); fallback = null;
     if (zero === null) zero = setTimeout(finish, 0);
   };
-  clearDeferredPatch = cleanup;
+  clearDeferredPatch = Object.assign(cleanup, { row: name });
   window.addEventListener("pointerup", onEnd, true);
   window.addEventListener("pointercancel", onEnd, true);
   window.addEventListener("blur", onEnd);
@@ -154,8 +154,9 @@ function setRecordListeners(add) {
   document[m]("keydown", onRecordKey, true); document[m]("pointerdown", onRecordPointer, true);
 }
 function startRecording(name) {
-  recordGen++; clearDeferredPatch?.();
-  const prev = recording; recording = name;
+  // A click on another row's button arrives before the deferred un-mark of the row just stopped: apply it now.
+  const stale = clearDeferredPatch?.row; recordGen++; clearDeferredPatch?.();
+  const prev = recording ?? stale; recording = name;
   setStatus("shortcut-status", "", false); setRecordListeners(true);
   if (prev && prev !== name) patchShortcutRow(prev);
   patchShortcutRow(name);
