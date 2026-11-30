@@ -1,9 +1,7 @@
 "use strict";
 
-// Integration tests for the background event page. The manifest's three
-// background scripts run in a vm context (one shared global, like Firefox's
-// event page) against a hand-written mock `browser` and a fake IndexedDB.
-
+// Integration tests for the background event page: the manifest's background scripts run in one vm
+// context (a shared global, like Firefox's event page) against a mock `browser` and a fake IndexedDB.
 const { test } = require("node:test");
 const strictAssert = require("node:assert/strict");
 const fs = require("node:fs");
@@ -11,2097 +9,1146 @@ const path = require("node:path");
 const vm = require("node:vm");
 const { IDBFactory, IDBKeyRange } = require("fake-indexeddb");
 
-// Objects built inside the vm context have that realm's Object.prototype, which
-// strict deep equality would flag; compare their plain-JSON shape instead.
+// vm-realm objects have a foreign Object.prototype that strict deep equality would flag: compare JSON shapes.
 const assert = Object.assign((...args) => strictAssert(...args), strictAssert, {
-  deepEqual(actual, expected, message) {
-    strictAssert.deepEqual(JSON.parse(JSON.stringify(actual ?? null)), expected, message);
-  },
+  deepEqual: (value, expected, msg) => strictAssert.deepEqual(JSON.parse(JSON.stringify(value ?? null)), expected, msg),
 });
 
 const ROOT = path.join(__dirname, "..");
 const MANIFEST = JSON.parse(fs.readFileSync(path.join(ROOT, "manifest.json"), "utf8"));
-const SCRIPTS = MANIFEST.background.scripts;
 const CHROME_MANIFEST = require("../scripts/build-chrome.js").chromeManifest();
-
 const EXT_ID = "@synthid-check";
 const EXT_BASE = "moz-extension://test-uuid/";
 const POPUP_URL = EXT_BASE + "src/popup/popup.html";
 const SYNTHID_URL = "https://synthid.com/";
-const SYNTHID_PATTERN = "https://synthid.com/*";
 const ALL_URLS = "<all_urls>";
-const ALL_SITES_REQUEST = { origins: [ALL_URLS] };
-
 const PNG = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 1, 2, 3, 4, 5, 6, 7, 8, 250, 251]);
+const dataUrl = (bytes) => "data:image/png;base64," + Buffer.from(bytes).toString("base64");
 const CDN_PNG = "https://cdn.example.com/img/cat.png";
+const SAME_ORIGIN_PNG = "https://example.com/a.png";
 const PAGE_URL = "https://example.com/page";
+const PICKER_JS = "src/content/picker.js";
+const NOTHING_FOUND = "No image, video or audio found here.";
 const SETTINGS_HINT = "Turn it back on in its settings: click the SynthID Check button in the toolbar, then Settings.";
+const REVOKED = { allSites: false }; // Firefox lets users remove <all_urls> after install
+const DECLINED = { allSites: false, requestResult: false };
+const DROP_ZONE_OFF = { syncStorage: { dropZone: false } };
+const SYNTHID_TAB = { url: SYNTHID_URL, active: true, windowId: 3, index: 3, openerTabId: 5 };
+const DROP_ZONE_DEFINITION = { id: "drop-zone", matches: [ALL_URLS], excludeMatches: ["https://synthid.com/*"],
+  js: ["src/content/resolve.js", "src/content/dropzone.js"], allFrames: true, runAt: "document_start" };
 
-// ---------------------------------------------------------------------------
-// Mock browser
-
-function makeEvent() {
-  const listeners = [];
-  return {
-    listeners,
-    addListener: (fn) => listeners.push(fn),
-    removeListener: (fn) => {
-      const i = listeners.indexOf(fn);
-      if (i >= 0) listeners.splice(i, 1);
-    },
-    hasListener: (fn) => listeners.includes(fn),
-    // Calls every listener synchronously, like the browser does.
-    fire: (...args) => listeners.map((l) => l(...args)),
-  };
+// ---- Mock browser ----
+const tick = () => new Promise((resolve) => setImmediate(resolve));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+async function ticks(n) {
+  for (let i = 0; i < n; i++) await tick();
 }
-
-function tick() {
-  return new Promise((resolve) => setImmediate(resolve));
-}
-
 async function waitFor(predicate, what, timeoutMs = 3000) {
-  const start = Date.now();
-  for (;;) {
+  for (const start = Date.now(); ; await tick()) {
     const value = await predicate();
     if (value) return value;
     if (Date.now() - start > timeoutMs) assert.fail(`Timed out waiting for ${what}`);
-    await tick();
   }
 }
-
-function matchesPattern(pattern, granted) {
-  return granted.has("<all_urls>") || granted.has(pattern);
+// fire() calls every listener synchronously, like the browser does.
+function makeEvent() {
+  const listeners = [];
+  return { listeners, addListener: (fn) => listeners.push(fn), fire: (...args) => listeners.map((l) => l(...args)) };
 }
+const EVENTS = ["menusOnClicked", "menusOnShown", "onInstalled", "onStartup", "onMessage", "commandsOnCommand",
+  "permissionsOnAdded", "permissionsOnRemoved", "tabsOnRemoved", "storageOnChanged"];
 
 function makeEnv(opts = {}) {
-  const calls = {
-    menusCreate: [],
-    menusRemoveAll: 0,
-    menusDuplicate: [],
-    menusUpdate: [],
-    menusRefresh: 0,
-    permissionsRequest: [],
-    permissionsContains: [],
-    executeScript: [],
-    tabsCreate: [],
-    fetch: [],
-    consoleWarn: [],
-    consoleError: [],
-  };
-  // Default install: access to all websites is granted up front.
-  const granted = new Set(opts.granted || []);
+  const calls = { menusRemoveAll: 0, menusRefresh: 0, menusCreate: [], menusDuplicate: [], menusUpdate: [],
+    permissionsRequest: [], executeScript: [], tabsCreate: [], fetch: [], consoleWarn: [], consoleError: [] };
+  const granted = new Set();
   if (opts.allSites !== false) granted.add(ALL_URLS);
-  if (opts.synthidGranted !== false) granted.add(SYNTHID_PATTERN);
-
+  if (opts.synthidGranted !== false) granted.add("https://synthid.com/*");
+  const ev = Object.fromEntries(EVENTS.map((name) => [name, makeEvent()]));
+  const scripts = new Map(); // scripting.registerContentScripts registry: id -> definition
+  // requestResult: what permissions.request resolves to. createDelay(n) / registryDelay(): optional delays of
+  // tabs.create (after the tab exists) and getRegisteredContentScripts. The handlers script executeScript and fetch.
   const env = {
-    calls,
-    granted,
-    createdTabs: [],
-    menuIds: new Set(),
-    // Optional hook: delay tabs.create's resolution (after the tab exists).
-    createDelay: null,
-    tabs: new Map(),
-    nextTabId: 100,
-    syncStorage: { ...(opts.syncStorage || {}) },
-    requestResult: opts.requestResult ?? true, // what permissions.request resolves to
-    inListener: false,
-    // Per-test scripted behaviour.
-    scriptHandler: () => [{ result: undefined }],
-    fetchHandler: async () => {
-      throw new TypeError("NetworkError: no fetch scripted");
-    },
-    getAllPromises: [],
+    calls, granted, events: ev, registeredScripts: scripts, scriptingLog: [], getAllPromises: [], createdTabs: [],
+    menuIds: new Set(), tabs: new Map(), nextTabId: 100, syncStorage: { ...opts.syncStorage },
+    requestResult: opts.requestResult ?? true, inListener: false, createDelay: null, registryDelay: null,
+    indexedDB: new IDBFactory(), scriptHandler: () => [{ result: undefined }],
+    fetchHandler: () => Promise.reject(new TypeError("NetworkError: no fetch scripted")),
   };
-
-  const events = {
-    menusOnClicked: makeEvent(),
-    menusOnShown: makeEvent(),
-    onInstalled: makeEvent(),
-    onStartup: makeEvent(),
-    onMessage: makeEvent(),
-    commandsOnCommand: makeEvent(),
-    permissionsOnAdded: makeEvent(),
-    permissionsOnRemoved: makeEvent(),
-    tabsOnRemoved: makeEvent(),
-    storageOnChanged: makeEvent(),
-  };
-  env.events = events;
-  // In-memory scripting.registerContentScripts registry (id -> definition) plus a call log.
-  env.registeredScripts = new Map();
-  env.scriptingLog = [];
-  // Optional hook: delay getRegisteredContentScripts' answer (to force overlapping syncs).
-  env.registryDelay = null;
-
+  env.settle = () => Promise.all(env.getAllPromises).then(tick);
   env.addTab = (tab) => {
     const full = { id: 1, windowId: 1, index: 0, url: PAGE_URL, incognito: false, active: true, ...tab };
-    env.tabs.set(full.id, full);
-    return full;
+    return env.tabs.set(full.id, full).get(full.id);
   };
-
   // Like the user toggling site access in about:addons: the browser fires the event.
-  env.grant = async (pattern) => {
-    granted.add(pattern);
-    events.permissionsOnAdded.fire({ origins: [pattern] });
-    await Promise.all(env.getAllPromises);
-    await tick();
-  };
-  env.revoke = async (pattern) => {
-    granted.delete(pattern);
-    events.permissionsOnRemoved.fire({ origins: [pattern] });
-    await Promise.all(env.getAllPromises);
-    await tick();
-  };
+  env.grant = (p) => (granted.add(p), ev.permissionsOnAdded.fire({ origins: [p] }), env.settle());
+  env.revoke = (p) => (granted.delete(p), ev.permissionsOnRemoved.fire({ origins: [p] }), env.settle());
 
+  const logged = (op, fn) => async (arg) => (env.scriptingLog.push(op), fn(arg));
+  const expectScript = (id, exists, problem = exists ? "does not exist" : "is already registered") => {
+    if (scripts.has(id) !== exists) throw new Error(`Content script with id "${id}" ${problem}`);
+  };
   const browser = {
     runtime: {
-      id: EXT_ID,
-      getURL: (p) => EXT_BASE + p,
-      getManifest: () => structuredClone(opts.chrome ? CHROME_MANIFEST : MANIFEST),
-      onInstalled: events.onInstalled,
-      onStartup: events.onStartup,
-      onMessage: events.onMessage,
-      openOptionsPage: async () => {
-        calls.openOptionsPage = (calls.openOptionsPage || 0) + 1;
-      },
+      id: EXT_ID, getURL: (p) => EXT_BASE + p, onInstalled: ev.onInstalled, onStartup: ev.onStartup,
+      onMessage: ev.onMessage, getManifest: () => structuredClone(opts.chrome ? CHROME_MANIFEST : MANIFEST),
+      openOptionsPage: async () => void (calls.openOptionsPage = (calls.openOptionsPage || 0) + 1),
     },
     menus: {
-      removeAll: async () => {
-        calls.menusRemoveAll++;
-        env.menuIds.clear();
-      },
+      removeAll: async () => void (calls.menusRemoveAll++, env.menuIds.clear()),
       create: (props) => {
-        calls.menusCreate.push(props);
         if (env.menuIds.has(props.id)) calls.menusDuplicate.push(props.id); // runtime.lastError in Firefox
+        calls.menusCreate.push(props);
         env.menuIds.add(props.id);
         return props.id;
       },
-      update: async (id, props) => {
-        calls.menusUpdate.push({ id, props });
-      },
-      refresh: async () => {
-        calls.menusRefresh++;
-      },
-      onClicked: events.menusOnClicked,
-      onShown: events.menusOnShown,
+      update: async (id, props) => void calls.menusUpdate.push({ id, props }),
+      refresh: async () => void calls.menusRefresh++,
+      onClicked: ev.menusOnClicked, onShown: ev.menusOnShown,
     },
-    commands: { onCommand: events.commandsOnCommand },
+    commands: { onCommand: ev.commandsOnCommand },
     permissions: {
       request: (perms) => {
         calls.permissionsRequest.push({ perms, synchronous: env.inListener });
         if (env.requestResult) for (const o of perms.origins || []) granted.add(o);
         return Promise.resolve(env.requestResult);
       },
-      contains: async (perms) => {
-        calls.permissionsContains.push(perms);
-        return (perms.origins || []).every((o) => matchesPattern(o, granted));
-      },
+      contains: async (perms) => (perms.origins || []).every((o) => granted.has(ALL_URLS) || granted.has(o)),
       getAll: () => {
-        const p = Promise.resolve({ permissions: [], origins: [...granted] });
-        env.getAllPromises.push(p);
-        return p;
+        env.getAllPromises.push(Promise.resolve({ permissions: [], origins: [...granted] }));
+        return env.getAllPromises.at(-1);
       },
-      onAdded: events.permissionsOnAdded,
-      onRemoved: events.permissionsOnRemoved,
+      onAdded: ev.permissionsOnAdded, onRemoved: ev.permissionsOnRemoved,
     },
     scripting: {
-      getRegisteredContentScripts: async (filter = {}) => {
-        env.scriptingLog.push("get");
-        const found = [...env.registeredScripts.values()].filter((s) => !filter.ids || filter.ids.includes(s.id));
+      getRegisteredContentScripts: logged("get", async (filter = {}) => {
+        const found = [...scripts.values()].filter((s) => !filter.ids || filter.ids.includes(s.id));
         if (env.registryDelay) await env.registryDelay();
         return structuredClone(found);
-      },
-      registerContentScripts: async (scripts) => {
-        env.scriptingLog.push("register");
-        for (const s of scripts) {
-          if (env.registeredScripts.has(s.id)) throw new Error(`Content script with id "${s.id}" is already registered`);
+      }),
+      registerContentScripts: logged("register", (list) => {
+        list.forEach((s) => expectScript(s.id, false));
+        list.forEach((s) => scripts.set(s.id, structuredClone(s)));
+      }),
+      unregisterContentScripts: logged("unregister", (filter = {}) => {
+        for (const id of filter.ids || [...scripts.keys()]) {
+          expectScript(id, true);
+          scripts.delete(id);
         }
-        for (const s of scripts) env.registeredScripts.set(s.id, structuredClone(s));
-      },
-      unregisterContentScripts: async (filter = {}) => {
-        env.scriptingLog.push("unregister");
-        for (const id of filter.ids || [...env.registeredScripts.keys()]) {
-          if (!env.registeredScripts.has(id)) throw new Error(`Content script with id "${id}" does not exist`);
-          env.registeredScripts.delete(id);
-        }
-      },
-      updateContentScripts: async (scripts) => {
-        env.scriptingLog.push("update");
-        for (const s of scripts) {
-          if (!env.registeredScripts.has(s.id)) throw new Error(`Content script with id "${s.id}" does not exist`);
-        }
-        for (const s of scripts) env.registeredScripts.set(s.id, { ...env.registeredScripts.get(s.id), ...structuredClone(s) });
-      },
-      executeScript: async (details) => {
-        calls.executeScript.push(details);
-        return env.scriptHandler(details);
-      },
+      }),
+      updateContentScripts: logged("update", (list) => {
+        list.forEach((s) => expectScript(s.id, true));
+        list.forEach((s) => scripts.set(s.id, { ...scripts.get(s.id), ...structuredClone(s) }));
+      }),
+      executeScript: async (details) => (calls.executeScript.push(details), env.scriptHandler(details)),
     },
     tabs: {
-      query: async (q = {}) => {
-        const all = [...env.tabs.values()];
-        return q.active ? all.filter((t) => t.active).slice(-1) : all;
-      },
+      query: async (q = {}) => [...env.tabs.values()].filter((t) => !q.active || t.active).slice(q.active ? -1 : 0),
       create: async (props) => {
         calls.tabsCreate.push(props);
         if (opts.failOpenerTabId && props.openerTabId !== undefined) {
           throw new Error("Invalid tab ID: openerTabId in another window");
         }
-        const opener = env.tabs.get(props.openerTabId);
-        const tab = env.addTab({
-          id: env.nextTabId++,
-          windowId: props.windowId ?? 1,
-          index: props.index ?? 0,
-          url: props.url,
-          active: props.active !== false,
-          incognito: opener ? Boolean(opener.incognito) : false,
-        });
+        const incognito = Boolean(env.tabs.get(props.openerTabId)?.incognito);
+        const { windowId = 1, index = 0, url, active } = props;
+        const tab = env.addTab({ id: env.nextTabId++, windowId, index, url, active: active !== false, incognito });
         env.createdTabs.push(tab);
         if (env.createDelay) await env.createDelay(calls.tabsCreate.length);
         return tab;
       },
-      get: async (id) => {
-        const tab = env.tabs.get(id);
-        if (!tab) throw new Error(`Invalid tab ID: ${id}`);
-        return tab;
-      },
-      remove: async () => {},
-      getCurrent: async () => undefined,
-      onRemoved: events.tabsOnRemoved,
+      get: async (id) => env.tabs.get(id) || Promise.reject(new Error(`Invalid tab ID: ${id}`)),
+      onRemoved: ev.tabsOnRemoved,
     },
-    storage: {
-      sync: {
-        get: async (defaults) => ({ ...defaults, ...env.syncStorage }),
-      },
-      onChanged: events.storageOnChanged,
-    },
+    storage: { sync: { get: async (keys) => ({ ...keys, ...env.syncStorage }) }, onChanged: ev.storageOnChanged },
   };
   if (opts.chrome) {
-    // Chrome has the same API under the name contextMenus.
+    // Chrome has the same API under the name contextMenus, and no onShown.
     browser.contextMenus = browser.menus;
     delete browser.menus;
-    delete browser.contextMenus.onShown; // Chrome has no onShown
+    delete browser.contextMenus.onShown;
   }
   env.browser = browser;
-
-  env.indexedDB = new IDBFactory();
-
-  env.send = async (msg, sender) => {
-    const results = events.onMessage.fire(msg, sender);
-    return results[0];
-  };
+  env.send = async (msg, sender) => ev.onMessage.fire(msg, sender)[0];
   env.synthidSender = (tabId, url = SYNTHID_URL) => ({ id: EXT_ID, url, tab: { id: tabId } });
-
-  // Fire menus.onClicked while flagging that we are inside the listener call.
-  env.click = (info, tab) => {
-    env.inListener = true;
-    try {
-      events.menusOnClicked.fire(info, tab);
-    } finally {
-      env.inListener = false;
-    }
-  };
-
-  // Fire commands.onCommand while flagging that we are inside the listener call.
-  env.command = (name, tab) => {
-    env.inListener = true;
-    try {
-      events.commandsOnCommand.fire(name, tab);
-    } finally {
-      env.inListener = false;
-    }
-  };
-
   env.synthidTabs = () => env.createdTabs.filter((t) => t.url === SYNTHID_URL);
-
-  const consoleMock = {
-    log() {},
-    info() {},
-    debug() {},
-    warn: (...a) => calls.consoleWarn.push(a),
-    error: (...a) => calls.consoleError.push(a),
+  // Fires a user-action event while flagging that we are inside the listener call.
+  const userAction = (event) => (...args) => {
+    env.inListener = true;
+    event.fire(...args);
+    env.inListener = false;
   };
+  env.click = userAction(ev.menusOnClicked);
+  env.command = userAction(ev.commandsOnCommand);
 
-  const sandbox = {
-    browser,
-    fetch: (url, init) => {
-      calls.fetch.push({ url, init });
-      return env.fetchHandler(url, init);
-    },
-    Blob,
-    Response,
-    AbortController,
-    URL,
-    URLSearchParams,
-    TextEncoder,
-    TextDecoder,
-    atob,
-    btoa,
-    crypto: globalThis.crypto,
-    structuredClone,
-    console: consoleMock,
-    setTimeout,
-    clearTimeout,
-    indexedDB: env.indexedDB,
-    IDBKeyRange,
-  };
-  if (opts.chrome) sandbox.location = { protocol: "chrome-extension:" };
-  env.context = vm.createContext(sandbox);
+  const log = (list) => (...args) => list.push(args);
+  env.context = vm.createContext({
+    browser, indexedDB: env.indexedDB, crypto: globalThis.crypto,
+    fetch: (url, init) => (calls.fetch.push({ url, init }), env.fetchHandler(url, init)),
+    console: { log() {}, info() {}, debug() {}, warn: log(calls.consoleWarn), error: log(calls.consoleError) },
+    ...{ Blob, Response, AbortController, URL, URLSearchParams, TextEncoder, TextDecoder, atob, btoa },
+    ...{ structuredClone, setTimeout, clearTimeout, IDBKeyRange },
+    ...(opts.chrome && { location: { protocol: "chrome-extension:" } }),
+  });
   return env;
 }
 
-// Loads the manifest's background scripts into a fresh context, in order.
-async function loadBackground(opts) {
-  const env = makeEnv(opts);
-  for (const rel of SCRIPTS) {
-    const file = path.join(ROOT, rel);
+// Runs the manifest's background scripts in the env's context, in order.
+function runBackground(env) {
+  for (const file of MANIFEST.background.scripts.map((rel) => path.join(ROOT, rel))) {
     new vm.Script(fs.readFileSync(file, "utf8"), { filename: file }).runInContext(env.context);
   }
-  // Let the startup permissions.getAll() refresh settle so the access cache is warm.
-  await Promise.all(env.getAllPromises);
-  await tick();
   return env;
 }
+async function loadBackground(opts) {
+  const env = runBackground(makeEnv(opts));
+  await env.settle(); // let the startup permissions.getAll() refresh warm the access cache
+  return env;
+}
+// Loads the background plus the usual source tab (env.source), installs the scripted fetch / executeScript,
+// awaits opts.setup(env), fires the trigger (a menu click or a synthid:picked message), then optionally
+// waits for its outcome: a new tab (env.created), a synthid.com tab (env.synthid) or a notice (env.notice).
+async function run(opts = {}) {
+  const env = await loadBackground(opts);
+  env.source = env.addTab(sourceTab(opts.tab));
+  if (opts.fetch) env.fetchHandler = opts.fetch;
+  if (opts.script) env.scriptHandler = opts.script;
+  await opts.setup?.(env);
+  if (opts.click) env.click(opts.click, env.source);
+  if ("pick" in opts) await pick(env, env.source, opts.pick);
+  if (opts.wait === "created") env.created = await waitCreated(env);
+  if (opts.wait === "synthid") env.synthid = await waitSynthid(env);
+  if (opts.wait === "notice") await waitNotice(env);
+  await ticks(opts.ticks || 0);
+  return env;
+}
+// A test that run()s `opts`, check()s `expected`, then runs any extra checks.
+const scenario = (title, opts, expected, extra) => test(title, async () => {
+  const env = await run(opts);
+  await check(env, expected);
+  await extra?.(env);
+});
 
-// ---------------------------------------------------------------------------
-// Helpers
+// ---- Helpers ----
+const pngResponse = (bytes = PNG, type = "image/png", headers = {}) =>
+  new Response(bytes, { status: 200, headers: { "content-type": type, ...headers } });
+const servePng = async () => pngResponse();
+const rejects = (message) => Promise.reject(new Error(message));
+const bytesOf = async (blob) => Array.from(new Uint8Array(await blob.arrayBuffer()));
+const sourceTab = (extra) => ({ id: 5, windowId: 3, index: 2, url: PAGE_URL, incognito: false, ...extra });
+const cdnMedia = () => ({ kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false });
+const blobMedia = (url) => ({ kind: "image", url, isBlob: true, isMediaSource: false });
+const imageClick = (srcUrl, extra) =>
+  ({ menuItemId: "check-media", srcUrl, pageUrl: PAGE_URL, frameId: 0, mediaType: "image", ...extra });
+const cdnClick = () => imageClick(CDN_PNG);
+const findClick = (targetElementId, extra) =>
+  ({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0, ...(targetElementId && { targetElementId }), ...extra });
+const pageSender = (tab, extra) => ({ id: EXT_ID, url: PAGE_URL, tab, frameId: 0, ...extra });
+const fromPopup = (env, msg, url = POPUP_URL) => env.send(msg, { id: EXT_ID, url });
+const pick = (env, tab, media) => env.send({ type: "synthid:picked", media }, pageSender(tab));
+const drop = (env, media, sender) => env.send({ type: "synthid:dropped", media }, sender);
+const getPending = (env, tabId) => env.send({ type: "synthid:getPending" }, env.synthidSender(tabId));
+const pendingOf = (env, tab) => getPending(env, tab.id);
+const attach = (env, signInRequired, sender) => env.send({ type: "synthid:attached", signInRequired }, sender);
+const clear = (env, sender) => env.send({ type: "synthid:clear" }, sender);
+const funcCall = (env) => env.calls.executeScript.find((d) => d.func);
+const injected = (env, file) => env.calls.executeScript.find((d) => (d.files || []).includes(file));
+const logCount = (env, op) => env.scriptingLog.filter((x) => x === op).length;
+const changesLog = (env) => env.scriptingLog.filter((x) => x !== "get");
+const installed = (env, reason = "install") => (env.events.onInstalled.fire({ reason }), waitMenus(env));
 
-function pngResponse(bytes = PNG, type = "image/png", extraHeaders = {}) {
-  return new Response(bytes, { status: 200, headers: { "content-type": type, ...extraHeaders } });
+// What the injected in-page fetch / blob read reports.
+const pageBlob = (extra) => ({ ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png", ...extra });
+const inPageFetch = (url = SAME_ORIGIN_PNG) => (d) => (d.func ? [{ result: pageBlob({ url }) }] : [{}]);
+const sameOriginCheck = () => ({ script: inPageFetch(), click: imageClick(SAME_ORIGIN_PNG) });
+const blobRead = () => (d) => (d.files ? [{}] : [{ result: pageBlob() }]);
+// Chrome delivers an ArrayBuffer of the worker's own realm, since executeScript can't return a Blob.
+const realmBlob = (env) =>
+  ({ ok: true, blob: new (vm.runInContext("Uint8Array", env.context))(PNG).buffer, type: "image/png" });
+// find-media's injected script reports `media`.
+const findMediaScript = (media) => (d) => [{ result: d.func ? media : undefined }];
+const findCdn = () => ({ fetch: servePng, script: findMediaScript(cdnMedia()) });
+
+const waitMenus = (env) => waitFor(() => env.calls.menusCreate.length === 2, "two menus.create calls");
+const waitPicker = (env, what = "picker injection") => waitFor(() => env.calls.executeScript.length === 2, what);
+const waitRegistered = (env, size = 1, what = "registration") =>
+  waitFor(() => env.registeredScripts.size === size, what);
+async function waitCreated(env, n = 1) {
+  await waitFor(() => env.createdTabs.length === n, "synthid tab");
+  return env.createdTabs[n - 1];
+}
+async function waitSynthid(env, n = 1) {
+  await waitFor(() => env.synthidTabs().length === n, "synthid tab");
+  return env.synthidTabs()[n - 1];
+}
+const bannerCalls = (env, tabId = 5) =>
+  env.calls.executeScript.filter((d) => d.target.tabId === tabId && d.func && typeof d.args?.[0]?.message === "string");
+// Waits for the single notice in the source tab; returns (and keeps as env.notice) what it showed.
+async function waitNotice(env, what = "notice", timeoutMs) {
+  await waitFor(() => bannerCalls(env).length === 1, what, timeoutMs);
+  return (env.notice = bannerCalls(env)[0].args[0]);
 }
 
-async function bytesOf(blob) {
-  return Array.from(new Uint8Array(await blob.arrayBuffer()));
-}
-
-function sourceTab(overrides = {}) {
-  return { id: 5, windowId: 3, index: 2, url: PAGE_URL, incognito: false, ...overrides };
-}
-
-function imageClick(srcUrl, overrides = {}) {
-  return {
-    menuItemId: "check-media",
-    srcUrl,
-    pageUrl: PAGE_URL,
-    frameId: 0,
-    mediaType: "image",
-    ...overrides,
-  };
-}
-
-async function diskRecords(env) {
-  const db = await new Promise((resolve, reject) => {
-    const r = env.indexedDB.open("synthid-check", 1);
-    r.onupgradeneeded = () => r.result.createObjectStore("pending", { keyPath: "tabId" });
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
-  });
-  try {
-    return await new Promise((resolve, reject) => {
-      const r = db.transaction("pending", "readonly").objectStore("pending").getAll();
-      r.onsuccess = () => resolve(r.result);
-      r.onerror = () => reject(r.error);
-    });
-  } finally {
-    db.close();
+// Checks each expected property (matched for RegExps, deeply for objects), naming it on failure.
+function assertProps(obj, expected) {
+  for (const [key, value] of Object.entries(expected)) {
+    if (value instanceof RegExp) assert.match(obj[key], value, key);
+    else (value && typeof value === "object" ? assert.deepEqual : assert.equal)(obj[key], value, key);
   }
 }
-
-async function getPending(env, tabId) {
-  return env.send({ type: "synthid:getPending" }, env.synthidSender(tabId));
+// Checks counts (env.calls.* and the derived ones below) and, by key: the fetched URLs, the tabs.create calls
+// (all, or just their URLs), the first injected function, the notice, the access request and the pending PNG.
+const COUNTS = { banners: (env) => bannerCalls(env).length, synthidTabs: (env) => env.synthidTabs().length,
+  createdTabs: (env) => env.createdTabs.length, registered: (env) => env.registeredScripts.size,
+  registers: (env) => logCount(env, "register") };
+async function check(env, expected) {
+  for (const [key, value] of Object.entries(expected)) {
+    if (key === "fetched") assert.deepEqual(env.calls.fetch.map((f) => f.url), value, key);
+    else if (key === "opened") assert.deepEqual(env.calls.tabsCreate.map((t) => t.url), value, key);
+    else if (key === "tabs") assert.deepEqual(env.calls.tabsCreate, value, key);
+    else if (key === "func") assertProps(funcCall(env), value);
+    else if (key === "notice") assertProps(env.notice, value);
+    else if (key === "accessRequested") assertAccessRequested(env);
+    else if (key === "png") await assertPng(await pendingOf(env, env.created ?? env.synthid), value);
+    else assert.equal(COUNTS[key] ? COUNTS[key](env) : env.calls[key].length, value, key);
+  }
 }
+async function assertPng(reply, props = {}, bytes = PNG) {
+  assertProps(reply, { found: true, ...props });
+  assert.deepEqual(await bytesOf(reply.blob), Array.from(bytes));
+}
+// permissions.request for all sites was made once, synchronously inside the listener.
+function assertAccessRequested(env) {
+  assert.equal(env.calls.permissionsRequest.length, 1, "permissions.request must be called before any await");
+  assertProps(env.calls.permissionsRequest[0], { synchronous: true, perms: { origins: [ALL_URLS] } });
+}
+const accessNotice = (what) =>
+  ({ state: "warn", message: `SynthID Check needs access to ${what}. ${SETTINGS_HINT}`, actions: [] });
+
+const settled = (request, done = "onsuccess") => new Promise((resolve, reject) => {
+  request[done] = () => resolve(request.result);
+  request.onerror = () => reject(request.error);
+});
+// Runs fn(store) in one transaction on the extension's database; resolves with fn's request result, if any.
+async function withStore(env, mode, fn) {
+  const open = env.indexedDB.open("synthid-check", 1);
+  open.onupgradeneeded = () => open.result.createObjectStore("pending", { keyPath: "tabId" });
+  const db = await settled(open);
+  const tx = db.transaction("pending", mode);
+  const request = fn(tx.objectStore("pending"));
+  await settled(tx, "oncomplete").finally(() => db.close());
+  return request?.result;
+}
+const diskRecords = (env) => withStore(env, "readonly", (store) => store.getAll());
 
 // Runs a data: URL check so a pending record exists; returns the synthid.com tab.
-async function seedPending(env, tab) {
-  env.addTab(tab);
-  const dataUrl = "data:image/png;base64," + Buffer.from(PNG).toString("base64");
-  env.click(imageClick(dataUrl), tab);
-  await waitFor(() => env.synthidTabs().length === 1, "synthid.com tab");
-  return env.synthidTabs()[0];
+async function seedPending(env, tabExtra) {
+  env.click(imageClick(dataUrl(PNG)), env.addTab(sourceTab(tabExtra)));
+  return waitSynthid(env);
 }
+// A test that starts with a pending record from seedPending(): fn gets { env, id, sender } for its synthid.com tab.
+const seededTest = (title, fn, tabExtra) => test(title, async () => {
+  const env = await loadBackground();
+  const { id } = await seedPending(env, tabExtra);
+  await fn({ env, id, sender: env.synthidSender(id) });
+});
 
-// Scripted executeScript for the find-media path.
-function findMediaScript(media) {
-  return (details) => {
-    if (details.func) return [{ result: media }];
-    return [{ result: undefined }];
-  };
-}
-
-function bannerCalls(env, tabId) {
-  return env.calls.executeScript.filter(
-    (d) => d.target.tabId === tabId && d.func && d.args && d.args[0] && typeof d.args[0].message === "string",
-  );
-}
-
-// ---------------------------------------------------------------------------
-// 1. Menus
-
+// ---- 1. Menus ----
 test("onInstalled creates the two menu items with the contract ids and contexts", async () => {
   const env = await loadBackground();
   assert.equal(env.events.onInstalled.listeners.length, 1);
-  env.events.onInstalled.fire({ reason: "install" });
-  await waitFor(() => env.calls.menusCreate.length === 2, "two menus.create calls");
+  await installed(env);
   assert.equal(env.calls.menusRemoveAll, 1);
   assert.deepEqual(env.calls.menusCreate, [
     { id: "check-media", title: "Check with SynthID", contexts: ["image", "video", "audio"] },
     { id: "find-media", title: "Find media under the cursor and check with SynthID", contexts: ["page", "frame", "link"] },
   ]);
 });
-
 test("the fallback item is hidden when the menu is on media, even media inside a link or frame", async () => {
   const env = await loadBackground();
-  const cases = [
-    { contexts: ["image", "link"], visible: false }, // Google Images: a thumbnail inside a link
-    { contexts: ["video", "frame"], visible: false },
-    { contexts: ["audio"], visible: false },
-    { contexts: ["link"], visible: true },
-    { contexts: ["frame"], visible: true },
-    { contexts: ["page"], visible: true },
-  ];
-  for (const [i, c] of cases.entries()) {
-    env.events.menusOnShown.fire({ contexts: c.contexts, menuIds: [] }, sourceTab());
-    await waitFor(() => env.calls.menusRefresh === i + 1, `refresh after ${c.contexts}`);
-    assert.deepEqual(env.calls.menusUpdate[i], { id: "find-media", props: { visible: c.visible } }, c.contexts.join());
+  const cases = [[["image", "link"], false], [["video", "frame"], false], [["audio"], false], [["link"], true],
+    [["frame"], true], [["page"], true]]; // [contexts, visible]; Google Images puts a thumbnail inside a link
+  for (const [i, [contexts, visible]] of cases.entries()) {
+    env.events.menusOnShown.fire({ contexts, menuIds: [] }, sourceTab());
+    await waitFor(() => env.calls.menusRefresh === i + 1, `refresh after ${contexts}`);
+    assert.deepEqual(env.calls.menusUpdate[i], { id: "find-media", props: { visible } }, contexts.join());
   }
 });
-
 test("Chrome: menus are created and clicks handled through contextMenus", async () => {
   const env = await loadBackground({ chrome: true });
-  env.events.onInstalled.fire({ reason: "install" });
-  await waitFor(() => env.calls.menusCreate.length === 2, "two contextMenus.create calls");
+  await installed(env);
   assert.deepEqual(env.calls.menusCreate.map((m) => m.id), ["check-media", "find-media"]);
   assert.equal(env.events.menusOnClicked.listeners.length, 1);
-
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
+  env.fetchHandler = servePng;
+  env.click(cdnClick(), env.addTab(sourceTab()));
   await waitFor(() => env.calls.tabsCreate.length === 1, "tabs.create");
-  assert.equal(env.calls.fetch[0].url, CDN_PNG);
+  await check(env, { fetched: [CDN_PNG] });
 });
 
-// ---------------------------------------------------------------------------
-// 2. Default install: access to all websites is granted, no prompts
-
+// ---- 2. Default install: access to all websites is granted, no prompts ----
 test("default install: a cross-origin image is fetched in the background without any permission request", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => env.calls.tabsCreate.length === 1, "tabs.create");
-  // Racing like a fast-loading tab: ask before the pending record is written.
-  const newTab = env.createdTabs[0];
-  const reply = await getPending(env, newTab.id);
-
-  assert.equal(env.calls.permissionsRequest.length, 0, "permissions.request must not be called");
-  assert.equal(env.calls.fetch.length, 1);
-  assert.equal(env.calls.fetch[0].url, CDN_PNG);
-  assert.equal(env.calls.fetch[0].init.credentials, "include");
-  assert.deepEqual(env.calls.tabsCreate[0], {
-    url: SYNTHID_URL,
-    active: true,
-    windowId: 3,
-    index: 3,
-    openerTabId: 5,
-  });
-
-  assert.equal(reply.found, true);
-  assert.equal(reply.name, "cat.png");
-  assert.equal(reply.type, "image/png");
-  assert.equal(reply.sourceUrl, CDN_PNG);
-  assert.equal(reply.autoAttach, true);
-  assert.equal(reply.signInSeen, false);
-  assert.deepEqual(await bytesOf(reply.blob), Array.from(PNG));
-
-  const rows = await diskRecords(env);
-  assert.equal(rows.length, 1);
-  assert.equal(rows[0].tabId, newTab.id);
-  assert.deepEqual(env.calls.consoleError, []);
+  const env = await run({ fetch: servePng, click: cdnClick(), wait: "created" });
+  const reply = await pendingOf(env, env.created); // racing like a fast-loading tab, before the record is written
+  await check(env, { permissionsRequest: 0, consoleError: 0, tabs: [SYNTHID_TAB] });
+  assert.deepEqual(env.calls.fetch.map((f) => [f.url, f.init.credentials]), [[CDN_PNG, "include"]]);
+  const props = { name: "cat.png", type: "image/png", sourceUrl: CDN_PNG, autoAttach: true, signInSeen: false };
+  await assertPng(reply, props);
+  assert.deepEqual((await diskRecords(env)).map((r) => r.tabId), [env.created.id]);
 });
-
-test("openInForeground=false opens synthid.com in the background", async () => {
-  const env = await loadBackground({ syncStorage: { openInForeground: false } });
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => env.calls.tabsCreate.length === 1, "tabs.create");
-  assert.equal(env.calls.tabsCreate[0].active, false);
-});
-
-test("default install: find-media with a cross-origin result fetches in the background, no request", async () => {
-  const env = await loadBackground();
-  env.scriptHandler = findMediaScript({ kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false });
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0, targetElementId: 42 }, tab);
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-
-  assert.equal(env.calls.permissionsRequest.length, 0);
-  assert.equal(env.calls.fetch.length, 1);
-  assert.equal(env.calls.fetch[0].url, CDN_PNG);
-  // The find-media script was run in the clicked frame with the target element id.
-  const finder = env.calls.executeScript.find((d) => d.func);
-  assert.deepEqual(finder.target, { tabId: 5, frameIds: [0] });
-  assert.deepEqual(finder.args, [42]);
-  const synth = env.calls.tabsCreate[0];
-  assert.deepEqual(synth, { url: SYNTHID_URL, active: true, windowId: 3, index: 3, openerTabId: 5 });
-  const pending = await getPending(env, env.synthidTabs()[0].id);
-  assert.equal(pending.found, true);
-  assert.equal(pending.sourceUrl, CDN_PNG);
-  assert.deepEqual(await bytesOf(pending.blob), Array.from(PNG));
-});
-
-for (const variant of [
-  {
-    name: "check-media without srcUrl",
-    info: { menuItemId: "check-media", pageUrl: PAGE_URL, frameId: 0, targetElementId: 42, mediaType: "image" },
-  },
-  {
-    name: "check-media with a blob: srcUrl",
-    info: { menuItemId: "check-media", srcUrl: "blob:https://example.com/xyz", pageUrl: PAGE_URL, frameId: 0, targetElementId: 42 },
-  },
+scenario("openInForeground=false opens synthid.com in the background",
+  { syncStorage: { openInForeground: false }, fetch: servePng, click: cdnClick(), wait: "created" },
+  { tabs: [{ ...SYNTHID_TAB, active: false }] });
+scenario("default install: find-media with a cross-origin result fetches in the background, no request",
+  { ...findCdn(), click: findClick(42), wait: "synthid" },
+  { permissionsRequest: 0, fetched: [CDN_PNG], tabs: [SYNTHID_TAB], png: { sourceUrl: CDN_PNG },
+    func: { target: { tabId: 5, frameIds: [0] }, args: [42] } }); // run in the clicked frame, on the target
+for (const [name, extra] of [
+  ["check-media without srcUrl", { mediaType: "image" }],
+  ["check-media with a blob: srcUrl", { srcUrl: "blob:https://example.com/xyz" }],
 ]) {
-  test(`${variant.name} falls back to finding the media, with no grant page`, async () => {
-    const env = await loadBackground();
-    env.scriptHandler = findMediaScript({ kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false });
-    env.fetchHandler = async () => pngResponse();
-    const tab = env.addTab(sourceTab());
-    env.click(variant.info, tab);
-    await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-    assert.equal(env.calls.permissionsRequest.length, 0);
-    assert.equal(env.calls.tabsCreate.length, 1);
-    assert.equal(env.calls.tabsCreate[0].url, SYNTHID_URL);
-    assert.equal(env.calls.fetch[0].url, CDN_PNG);
-  });
+  scenario(`${name} falls back to finding the media, with no grant page`,
+    { ...findCdn(), click: findClick(42, { menuItemId: "check-media", ...extra }), wait: "synthid" },
+    { permissionsRequest: 0, opened: [SYNTHID_URL], fetched: [CDN_PNG] });
 }
 
-// ---------------------------------------------------------------------------
-// 3. Site access revoked (Firefox lets users remove <all_urls> after install)
-
+// ---- 3. Site access revoked ----
 test("access revoked: check-media requests <all_urls> synchronously inside the click, then proceeds when granted", async () => {
-  const env = await loadBackground({ allSites: false });
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-
-  env.inListener = true;
-  env.events.menusOnClicked.fire(imageClick(CDN_PNG), tab);
-  // Straight after the listener returned, with no microtask having run yet:
-  const synchronousCalls = env.calls.permissionsRequest.length;
-  env.inListener = false;
-
-  assert.equal(synchronousCalls, 1, "permissions.request must be called before any await");
-  assert.equal(env.calls.permissionsRequest[0].synchronous, true);
-  assert.deepEqual(env.calls.permissionsRequest[0].perms, ALL_SITES_REQUEST);
+  const env = await run({ ...REVOKED, fetch: servePng });
+  env.click(cdnClick(), env.source);
+  assertAccessRequested(env); // straight after the listener returned, with no microtask having run yet
   assert.equal(env.calls.fetch.length, 0, "no fetch before the grant resolves");
-
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab after grant");
-  assert.equal(env.calls.permissionsRequest.length, 1, "asked exactly once");
-  assert.equal(env.calls.fetch.length, 1);
-  assert.equal(env.calls.fetch[0].url, CDN_PNG);
-  const reply = await getPending(env, env.createdTabs[0].id);
-  assert.equal(reply.found, true);
-  assert.deepEqual(await bytesOf(reply.blob), Array.from(PNG));
-  assert.equal(env.calls.tabsCreate.length, 1);
+  env.created = await waitCreated(env);
+  await check(env, { png: {}, permissionsRequest: 1, tabsCreate: 1, fetched: [CDN_PNG] });
 });
+// The request's `synchronous` flag shows it was made inside the click listener.
+scenario("access revoked: find-media also requests <all_urls> synchronously, then proceeds when granted",
+  { ...REVOKED, ...findCdn(), click: findClick(42), wait: "synthid" },
+  { accessRequested: true, tabsCreate: 1, fetched: [CDN_PNG] });
+scenario("access revoked and declined: a cross-origin image gets the access notice, no tab and no grant page",
+  { ...DECLINED, click: cdnClick(), wait: "notice" }, // and no second request outside the click
+  { accessRequested: true, notice: accessNotice("websites to download this file"), fetch: 0, tabsCreate: 0 });
+scenario("access revoked and declined: a same-origin image is still fetched inside the page (activeTab)",
+  { ...DECLINED, fetch: servePng, ...sameOriginCheck(), wait: "created" },
+  { fetch: 0, opened: [SYNTHID_URL], banners: 0,
+    png: { name: "a.png" }, func: { target: { tabId: 5, frameIds: [0] } } },
+  (env) => assert.equal(funcCall(env).args[0], SAME_ORIGIN_PNG));
+scenario("access revoked and declined: an image in a same-origin top page but a cross-origin frame is fetched in the top frame",
+  { ...DECLINED, script: inPageFetch(), wait: "created",
+    click: imageClick(SAME_ORIGIN_PNG, { frameId: 7, frameUrl: "https://ads.example.net/frame" }) },
+  { func: { target: { tabId: 5, frameIds: [0] } } });
+scenario("access revoked and declined: picking cross-origin media gets the access notice and requests nothing",
+  { ...DECLINED, pick: cdnMedia(), wait: "notice" }, // picking is not a user-action handler
+  { notice: { message: /needs access to websites to download this file/ }, permissionsRequest: 0, tabsCreate: 0,
+    fetch: 0 });
+// Granted without the extension seeing the event (e.g. the event page was asleep).
+scenario("access granted via the browser mid-session: picked media is fetched, found through contains() even if the cache missed it",
+  { ...REVOKED, fetch: servePng, setup: (env) => env.granted.add(ALL_URLS), pick: cdnMedia(), wait: "synthid" },
+  { permissionsRequest: 0, fetch: 1 });
+scenario("permissions.onRemoved for <all_urls> updates the cache: the next click requests access",
+  { fetch: servePng, setup: (env) => env.revoke(ALL_URLS), click: cdnClick(), wait: "created" },
+  { accessRequested: true });
+scenario("permissions.onAdded for <all_urls> updates the cache: a later click skips the request",
+  { ...REVOKED, fetch: servePng, setup: (env) => env.grant(ALL_URLS), click: cdnClick(), wait: "created" },
+  { permissionsRequest: 0 });
+scenario("removing an unrelated permission leaves the cache alone", {
+  fetch: servePng, click: cdnClick(), wait: "created",
+  setup: (env) => (env.granted.add("https://cdn.example.com/*"), env.revoke("https://cdn.example.com/*")),
+}, { permissionsRequest: 0 });
 
-test("access revoked: find-media also requests <all_urls> synchronously, then proceeds when granted", async () => {
-  const env = await loadBackground({ allSites: false });
-  env.scriptHandler = findMediaScript({ kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false });
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0, targetElementId: 42 }, tab);
-  assert.equal(env.calls.permissionsRequest.length, 1);
-  assert.equal(env.calls.permissionsRequest[0].synchronous, true);
-  assert.deepEqual(env.calls.permissionsRequest[0].perms, ALL_SITES_REQUEST);
-
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.equal(env.calls.permissionsRequest.length, 1);
-  assert.equal(env.calls.fetch[0].url, CDN_PNG);
-  assert.equal(env.calls.tabsCreate.length, 1);
-});
-
-test("access revoked and declined: a cross-origin image gets the access notice, no tab and no grant page", async () => {
-  const env = await loadBackground({ allSites: false, requestResult: false });
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-  assert.equal(env.calls.permissionsRequest.length, 1);
-
-  await waitFor(() => bannerCalls(env, 5).length === 1, "access notice");
-  const [notice] = bannerCalls(env, 5);
-  assert.equal(notice.args[0].state, "warn");
-  assert.equal(
-    notice.args[0].message,
-    `SynthID Check needs access to websites to download this file. ${SETTINGS_HINT}`,
-  );
-  assert.deepEqual(notice.args[0].actions, []);
-  assert.equal(env.calls.fetch.length, 0);
-  assert.equal(env.calls.tabsCreate.length, 0, "no synthid.com tab and no grant page");
-  assert.equal(env.calls.permissionsRequest.length, 1, "no second request outside the click");
-});
-
-test("access revoked and declined: a same-origin image is still fetched inside the page (activeTab)", async () => {
-  const env = await loadBackground({ allSites: false, requestResult: false });
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  env.scriptHandler = (d) =>
-    d.func
-      ? [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png", url: "https://example.com/a.png" } }]
-      : [{}];
-  env.click(imageClick("https://example.com/a.png"), tab);
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-
-  assert.equal(env.calls.fetch.length, 0, "no background fetch without access");
-  const inPage = env.calls.executeScript.find((d) => d.func);
-  assert.deepEqual(inPage.target, { tabId: 5, frameIds: [0] });
-  assert.deepEqual(inPage.args[0], "https://example.com/a.png");
-  assert.equal(env.calls.tabsCreate.length, 1);
-  assert.equal(env.calls.tabsCreate[0].url, SYNTHID_URL);
-  const reply = await getPending(env, env.createdTabs[0].id);
-  assert.equal(reply.found, true);
-  assert.equal(reply.name, "a.png");
-  assert.deepEqual(await bytesOf(reply.blob), Array.from(PNG));
-  assert.deepEqual(bannerCalls(env, 5), []);
-});
-
-test("access revoked and declined: an image in a same-origin top page but a cross-origin frame is fetched in the top frame", async () => {
-  const env = await loadBackground({ allSites: false, requestResult: false });
-  const tab = env.addTab(sourceTab());
-  env.scriptHandler = (d) =>
-    d.func
-      ? [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png", url: "https://example.com/a.png" } }]
-      : [{}];
-  env.click(
-    imageClick("https://example.com/a.png", { frameId: 7, frameUrl: "https://ads.example.net/frame" }),
-    tab,
-  );
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-  const inPage = env.calls.executeScript.find((d) => d.func);
-  assert.deepEqual(inPage.target, { tabId: 5, frameIds: [0] });
-});
-
-test("access revoked and declined: picking cross-origin media gets the access notice and requests nothing", async () => {
-  const env = await loadBackground({ allSites: false, requestResult: false });
-  const tab = env.addTab(sourceTab());
-  const media = { kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false };
-  await env.send({ type: "synthid:picked", media }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 });
-  await waitFor(() => bannerCalls(env, 5).length === 1, "access notice");
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /needs access to websites to download this file/);
-  assert.equal(env.calls.permissionsRequest.length, 0, "not a user-action handler");
-  assert.equal(env.calls.tabsCreate.length, 0);
-  assert.equal(env.calls.fetch.length, 0);
-});
-
-test("access granted via the browser mid-session: picked media is fetched, found through contains() even if the cache missed it", async () => {
-  const env = await loadBackground({ allSites: false });
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  // Granted without the extension seeing the event (e.g. the event page was asleep).
-  env.granted.add(ALL_URLS);
-  const media = { kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false };
-  await env.send({ type: "synthid:picked", media }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 });
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.equal(env.calls.permissionsRequest.length, 0);
-  assert.equal(env.calls.fetch.length, 1);
-});
-
-test("permissions.onRemoved for <all_urls> updates the cache: the next click requests access", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  await env.revoke(ALL_URLS);
-  env.click(imageClick(CDN_PNG), tab);
-  assert.equal(env.calls.permissionsRequest.length, 1);
-  assert.equal(env.calls.permissionsRequest[0].synchronous, true);
-  assert.deepEqual(env.calls.permissionsRequest[0].perms, ALL_SITES_REQUEST);
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-});
-
-test("permissions.onAdded for <all_urls> updates the cache: a later click skips the request", async () => {
-  const env = await loadBackground({ allSites: false });
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  await env.grant(ALL_URLS);
-  env.click(imageClick(CDN_PNG), tab);
-  assert.equal(env.calls.permissionsRequest.length, 0);
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-});
-
-test("removing an unrelated permission leaves the cache alone", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  env.granted.add("https://cdn.example.com/*");
-  await env.revoke("https://cdn.example.com/*");
-  env.click(imageClick(CDN_PNG), tab);
-  assert.equal(env.calls.permissionsRequest.length, 0);
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-});
-
-// ---------------------------------------------------------------------------
-// 4. data: URL
-
-test("a data: URL image is decoded locally without fetch or permission request", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  const dataUrl = "data:image/png;base64," + Buffer.from(PNG).toString("base64");
-  env.click(imageClick(dataUrl), tab);
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-
-  assert.equal(env.calls.fetch.length, 0);
-  assert.equal(env.calls.permissionsRequest.length, 0);
-  const reply = await getPending(env, env.createdTabs[0].id);
-  assert.equal(reply.found, true);
-  assert.equal(reply.type, "image/png");
-  assert.equal(reply.name, "synthid-check.png");
-  assert.equal(reply.sourceUrl, PAGE_URL);
-  assert.deepEqual(await bytesOf(reply.blob), Array.from(PNG));
-});
-
-test("a malformed data: URL shows a notice", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick("data:image/png;base64,@@@not-base64@@@"), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /embedded file/);
-  assert.equal(env.createdTabs.length, 0);
-});
-
-// ---------------------------------------------------------------------------
-// 5. Rejected files
-
-test("an unsupported response type opens no synthid tab and injects a notice into the source tab", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async () =>
-    new Response("<html>login</html>", { headers: { "content-type": "text/html; charset=utf-8" } });
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-
-  await waitFor(() => bannerCalls(env, 5).length === 1, "unsupported notice");
-  assert.equal(env.calls.tabsCreate.length, 0);
-
+// ---- 4. data: URLs and rejected files ----
+scenario("a data: URL image is decoded locally without fetch or permission request",
+  { click: imageClick(dataUrl(PNG)), wait: "created" },
+  { fetch: 0, permissionsRequest: 0, png: { type: "image/png", name: "synthid-check.png", sourceUrl: PAGE_URL } });
+scenario("a malformed data: URL shows a notice",
+  { click: imageClick("data:image/png;base64,@@@not-base64@@@"), wait: "notice" },
+  { notice: { message: /embedded file/ }, createdTabs: 0 });
+scenario("an unsupported response type opens no synthid tab and injects a notice into the source tab",
+  { fetch: async () => new Response("<html>login</html>", { headers: { "content-type": "text/html; charset=utf-8" } }),
+    click: cdnClick(), wait: "notice" },
+  { tabsCreate: 0, notice: { state: "warn", title: "SynthID Check", message: /This file is text\/html\./ } },
   // The banner library is injected first, then the show() call.
-  const sourceCalls = env.calls.executeScript.filter((d) => d.target.tabId === 5);
-  assert.deepEqual(sourceCalls[0].files, ["src/content/banner.js"]);
-  const shown = bannerCalls(env, 5)[0].args[0];
-  assert.equal(shown.state, "warn");
-  assert.equal(shown.title, "SynthID Check");
-  assert.match(shown.message, /This file is text\/html\./);
-});
-
-test("an octet-stream response with an image extension is accepted and re-typed from the extension", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async () => pngResponse(PNG, "application/octet-stream");
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-  const reply = await getPending(env, env.createdTabs[0].id);
-  assert.equal(reply.type, "image/png");
-  assert.equal(reply.name, "cat.png");
-  assert.equal(reply.blob.type, "image/png");
-});
-
+  (env) => assert.deepEqual(env.calls.executeScript.find((d) => d.target.tabId === 5).files,
+    ["src/content/banner.js"]));
+scenario("an octet-stream response with an image extension is accepted and re-typed from the extension",
+  { fetch: async () => pngResponse(PNG, "application/octet-stream"), click: cdnClick(), wait: "created" },
+  { png: { type: "image/png", name: "cat.png" } },
+  async (env) => assert.equal((await pendingOf(env, env.created)).blob.type, "image/png"));
 test("HTTP errors, empty bodies and oversized files show notices", async () => {
-  const cases = [
+  for (const [response, message] of [
     [() => new Response("nope", { status: 404 }), /Couldn't download the file \(404\)/],
     [() => pngResponse(new Uint8Array(0)), /The file is empty/],
     [() => pngResponse(PNG, "image/png", { "content-length": String(300 * 1024 * 1024) }), /larger than 200 MB/],
-  ];
-  for (const [make, expected] of cases) {
-    const env = await loadBackground();
-    env.fetchHandler = async () => make();
-    const tab = env.addTab(sourceTab());
-    env.click(imageClick(CDN_PNG), tab);
-    await waitFor(() => bannerCalls(env, 5).length === 1, `notice for ${expected}`);
-    assert.match(bannerCalls(env, 5)[0].args[0].message, expected);
-    assert.equal(env.calls.tabsCreate.length, 0);
+  ]) {
+    const env = await run({ fetch: async () => response(), click: cdnClick(), wait: "notice" });
+    await check(env, { notice: { message }, tabsCreate: 0 });
   }
 });
+// Only reachable with access revoked: all-sites access includes synthid.com.
+scenario("without synthid.com host access nothing is opened and the user is told",
+  { ...DECLINED, synthidGranted: false, ...sameOriginCheck(), wait: "notice" },
+  { notice: accessNotice("synthid.com to attach the file"), tabsCreate: 0 });
+scenario("if openerTabId is rejected, synthid.com is opened as a plain tab in the same window",
+  { failOpenerTabId: true, fetch: servePng, click: cdnClick(), wait: "created" },
+  { tabs: [SYNTHID_TAB, { url: SYNTHID_URL, active: true, windowId: 3 }], png: {} });
 
-test("without synthid.com host access nothing is opened and the user is told", async () => {
-  // Only reachable with access revoked: all-sites access includes synthid.com.
-  const env = await loadBackground({ allSites: false, synthidGranted: false, requestResult: false });
-  env.scriptHandler = (d) =>
-    d.func
-      ? [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png", url: "https://example.com/a.png" } }]
-      : [{}];
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick("https://example.com/a.png"), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "access notice");
-  const notice = bannerCalls(env, 5)[0].args[0];
-  assert.equal(
-    notice.message,
-    `SynthID Check needs access to synthid.com to attach the file. ${SETTINGS_HINT}`,
-  );
-  assert.equal(notice.state, "warn");
-  assert.deepEqual(notice.actions, []);
-  assert.equal(env.calls.tabsCreate.length, 0);
-});
-
-test("if openerTabId is rejected, synthid.com is opened as a plain tab in the same window", async () => {
-  const env = await loadBackground({ failOpenerTabId: true });
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => env.createdTabs.length === 1, "fallback tab");
-  assert.equal(env.calls.tabsCreate.length, 2);
-  assert.deepEqual(env.calls.tabsCreate[1], { url: SYNTHID_URL, active: true, windowId: 3 });
-  const reply = await getPending(env, env.createdTabs[0].id);
-  assert.equal(reply.found, true);
-});
-
-// ---------------------------------------------------------------------------
-// 6. Messages
-
-test("getPending from a non-synthid sender is rejected", async () => {
-  const env = await loadBackground();
-  const newTab = await seedPending(env, sourceTab());
-  const id = newTab.id;
-
-  const evil = await env.send({ type: "synthid:getPending" }, env.synthidSender(id, "https://evil.example/"));
-  assert.deepEqual(evil, { found: false });
-  const lookalike = await env.send(
-    { type: "synthid:getPending" },
-    env.synthidSender(id, "https://synthid.com.evil.example/"),
-  );
-  assert.deepEqual(lookalike, { found: false });
-  const noTab = await env.send({ type: "synthid:getPending" }, { id: EXT_ID, url: SYNTHID_URL });
-  assert.deepEqual(noTab, { found: false });
-  // A message from another extension is ignored entirely (no reply).
-  const foreign = await env.send({ type: "synthid:getPending" }, { ...env.synthidSender(id), id: "other@ext" });
-  assert.equal(foreign, undefined);
-  // Unknown / malformed messages are ignored.
-  assert.equal(await env.send({ type: "nope" }, env.synthidSender(id)), undefined);
-  assert.equal(await env.send(null, env.synthidSender(id)), undefined);
-
-  // The real sender still gets the file.
+// ---- 6. Messages ----
+seededTest("getPending from a non-synthid sender is rejected", async ({ env, id, sender }) => {
+  const get = (from) => env.send({ type: "synthid:getPending" }, from);
+  const evil = ["https://evil.example/", "https://synthid.com.evil.example/"].map((u) => env.synthidSender(id, u));
+  for (const from of [...evil, { id: EXT_ID, url: SYNTHID_URL }]) assert.deepEqual(await get(from), { found: false });
+  // A message from another extension is ignored entirely (no reply), as are unknown / malformed ones.
+  assert.equal(await get({ ...sender, id: "other@ext" }), undefined);
+  assert.equal(await env.send({ type: "nope" }, sender), undefined);
+  assert.equal(await env.send(null, sender), undefined);
+  // The real sender still gets the file; a synthid tab without a record just gets found:false.
   assert.equal((await getPending(env, id)).found, true);
-  // A synthid tab without a record just gets found:false.
   assert.deepEqual(await getPending(env, 4242), { found: false });
 });
-
-test("synthid:attached sets autoAttach to signInRequired and records the sign-in state", async () => {
-  const env = await loadBackground();
-  const id = (await seedPending(env, sourceTab())).id;
+seededTest("synthid:attached sets autoAttach to signInRequired and records the sign-in state", async ({ env, id, sender }) => {
   assert.equal((await getPending(env, id)).autoAttach, true);
-
-  const ok = await env.send({ type: "synthid:attached", signInRequired: false }, env.synthidSender(id));
-  assert.deepEqual(ok, { ok: true });
-  let reply = await getPending(env, id);
-  assert.equal(reply.autoAttach, false);
-  assert.equal(reply.signInSeen, false);
+  assert.deepEqual(await attach(env, false, sender), { ok: true });
+  assertProps(await getPending(env, id), { autoAttach: false, signInSeen: false });
   assert.equal(typeof (await diskRecords(env))[0].attachedAt, "number");
-
-  await env.send({ type: "synthid:attached", signInRequired: true }, env.synthidSender(id));
-  reply = await getPending(env, id);
-  assert.equal(reply.autoAttach, true);
-  assert.equal(reply.signInSeen, true);
-
-  // signInSeen is sticky, autoAttach follows the latest flag.
-  await env.send({ type: "synthid:attached", signInRequired: false }, env.synthidSender(id));
-  reply = await getPending(env, id);
-  assert.equal(reply.autoAttach, false);
-  assert.equal(reply.signInSeen, true);
+  await attach(env, true, sender);
+  assertProps(await getPending(env, id), { autoAttach: true, signInSeen: true });
+  await attach(env, false, sender); // signInSeen is sticky, autoAttach follows the latest flag
+  assertProps(await getPending(env, id), { autoAttach: false, signInSeen: true });
 });
-
-test("attached and clear from a non-synthid sender are refused and change nothing", async () => {
-  const env = await loadBackground();
-  const id = (await seedPending(env, sourceTab())).id;
+seededTest("attached and clear from a non-synthid sender are refused and change nothing", async ({ env, id }) => {
   const evil = env.synthidSender(id, "https://evil.example/");
-  assert.deepEqual(await env.send({ type: "synthid:attached", signInRequired: false }, evil), { ok: false });
-  assert.deepEqual(await env.send({ type: "synthid:clear" }, evil), { ok: false });
-  const reply = await getPending(env, id);
-  assert.equal(reply.found, true);
-  assert.equal(reply.autoAttach, true);
+  assert.deepEqual(await attach(env, false, evil), { ok: false });
+  assert.deepEqual(await clear(env, evil), { ok: false });
+  assertProps(await getPending(env, id), { found: true, autoAttach: true });
 });
-
-test("synthid:clear removes the pending record", async () => {
-  const env = await loadBackground();
-  const id = (await seedPending(env, sourceTab())).id;
-  assert.deepEqual(await env.send({ type: "synthid:clear" }, env.synthidSender(id)), { ok: true });
+seededTest("synthid:clear removes the pending record", async ({ env, id, sender }) => {
+  assert.deepEqual(await clear(env, sender), { ok: true });
   assert.deepEqual(await getPending(env, id), { found: false });
   assert.deepEqual(await diskRecords(env), []);
 });
-
-test("closing the synthid.com tab removes the pending record", async () => {
-  const env = await loadBackground();
-  const id = (await seedPending(env, sourceTab())).id;
+seededTest("closing the synthid.com tab removes the pending record", async ({ env, id }) => {
   assert.equal((await diskRecords(env)).length, 1);
   env.events.tabsOnRemoved.fire(id, { windowId: 3, isWindowClosing: false });
   await waitFor(async () => (await diskRecords(env)).length === 0, "record removed");
   assert.deepEqual(await getPending(env, id), { found: false });
 });
-
-test("records are keyed by tab: another synthid tab cannot read them", async () => {
-  const env = await loadBackground();
-  const id = (await seedPending(env, sourceTab())).id;
+seededTest("records are keyed by tab: another synthid tab cannot read them", async ({ env, id }) => {
   assert.deepEqual(await getPending(env, id + 1), { found: false });
 });
-
-test("expired records are not returned and are deleted", async () => {
-  const env = await loadBackground();
-  const id = (await seedPending(env, sourceTab())).id;
-  const tenMinutesFifteenSeconds = 10 * 60 * 1000 + 15000;
-  // Age the stored record instead of faking the clock.
-  const db = await new Promise((resolve, reject) => {
-    const r = env.indexedDB.open("synthid-check", 1);
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
+seededTest("expired records are not returned and are deleted", async ({ env, id }) => {
+  await withStore(env, "readwrite", (store) => {
+    const g = store.get(id); // age the stored record by 10m15s instead of faking the clock
+    g.onsuccess = () => store.put({ ...g.result, createdAt: Date.now() - (10 * 60 * 1000 + 15000) });
   });
-  await new Promise((resolve, reject) => {
-    const tx = db.transaction("pending", "readwrite");
-    const store = tx.objectStore("pending");
-    const g = store.get(id);
-    g.onsuccess = () => store.put({ ...g.result, createdAt: Date.now() - tenMinutesFifteenSeconds });
-    tx.oncomplete = resolve;
-    tx.onerror = () => reject(tx.error);
-  });
-  db.close();
   assert.deepEqual(await getPending(env, id), { found: false });
   assert.deepEqual(await diskRecords(env), []);
 });
 
-// ---------------------------------------------------------------------------
-// 7. Private windows
-
+// ---- 7. Private windows ----
 test("private window media never reaches IndexedDB but getPending still returns it", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab({ incognito: true }));
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-  const id = env.createdTabs[0].id;
-
-  const reply = await getPending(env, id);
-  assert.equal(reply.found, true);
-  assert.equal(reply.name, "cat.png");
-  assert.deepEqual(await bytesOf(reply.blob), Array.from(PNG));
+  const env = await run({ tab: { incognito: true }, fetch: servePng, click: cdnClick(), wait: "created" });
+  const { id } = env.created;
+  await assertPng(await getPending(env, id), { name: "cat.png" });
   assert.deepEqual(await diskRecords(env), [], "nothing may be written to disk in a private window");
-
-  // The rest of the lifecycle works against the in-memory record too.
-  await env.send({ type: "synthid:attached", signInRequired: false }, env.synthidSender(id));
+  await attach(env, false, env.synthidSender(id)); // the rest of the lifecycle uses the in-memory record too
   assert.equal((await getPending(env, id)).autoAttach, false);
   assert.deepEqual(await diskRecords(env), []);
-
   env.events.tabsOnRemoved.fire(id, {});
   await waitFor(async () => (await getPending(env, id)).found === false, "memory record removed");
 });
-
-test("private window data: URL media also stays out of IndexedDB", async () => {
-  const env = await loadBackground();
-  const newTab = await seedPending(env, sourceTab({ incognito: true }));
-  assert.equal((await getPending(env, newTab.id)).found, true);
+seededTest("private window data: URL media also stays out of IndexedDB", async ({ env, id, sender }) => {
+  assert.equal((await getPending(env, id)).found, true);
   assert.deepEqual(await diskRecords(env), []);
-  assert.deepEqual(await env.send({ type: "synthid:clear" }, env.synthidSender(newTab.id)), { ok: true });
-  assert.deepEqual(await getPending(env, newTab.id), { found: false });
-});
+  assert.deepEqual(await clear(env, sender), { ok: true });
+  assert.deepEqual(await getPending(env, id), { found: false });
+}, { incognito: true });
 
-// ---------------------------------------------------------------------------
-// 8. find-media
-
+// ---- 8. find-media ----
 // Runs an injected func the way the content script world would, with the given globals.
-function runInjected(details, globals) {
-  return vm.runInNewContext(`(${details.func})(...args)`, { ...globals, args: details.args });
+const runInjected = (details, globals) =>
+  vm.runInNewContext(`(${details.func})(...args)`, { ...globals, args: details.args });
+const runsInjected = (globals) => (d) => (d.func ? [{ result: runInjected(d, globals) }] : [{}]);
+const noElement = { fromElement: () => assert.fail("no element") };
+// Chrome's find-media script in a page where context-target.js never ran.
+const noTargetScript = (onOther = () => [{ result: undefined }]) => (d) => {
+  if (!d.func || d.args?.length !== 1 || d.args[0] !== null) return d.func ? onOther(d) : [{}];
+  return [{ result: runInjected(d, { browser: {}, SynthIDResolve: noElement }) }];
+};
+// Runs the first (matching) injected func as the finder, in which `el` resolves to the CDN image.
+function finderScript(el, globals, isFinder = () => true) {
+  const finder = {};
+  finder.script = (d) => {
+    if (!d.func) return [{}];
+    if (finder.call || !isFinder(d)) return [{ result: undefined }];
+    finder.call = d;
+    const SynthIDResolve = { fromElement: (e) => (e === el ? cdnMedia() : null) };
+    return [{ result: (finder.result = runInjected(d, { ...globals, SynthIDResolve })) }];
+  };
+  return finder;
 }
 
 test("find-media: the injected script asks Firefox for the right-clicked element", async () => {
-  const env = await loadBackground();
   const el = { tag: "img" };
-  const media = { kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false };
   const asked = [];
-  let finderResult;
-  env.scriptHandler = (d) => {
-    if (!d.func) return [{}];
-    if (d.args && d.args.length === 1 && !finderResult) {
-      finderResult = runInjected(d, {
-        browser: { menus: { getTargetElement: (id) => (asked.push(id), el) } },
-        SynthIDResolve: { fromElement: (e) => (e === el ? media : null) },
-      });
-      return [{ result: finderResult }];
-    }
-    return [{ result: undefined }];
-  };
-  env.fetchHandler = async () => pngResponse();
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0, targetElementId: 42 }, env.addTab(sourceTab()));
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
+  const globals = { browser: { menus: { getTargetElement: (id) => (asked.push(id), el) } } };
+  const finder = finderScript(el, globals, (d) => d.args?.length === 1);
+  await run({ fetch: servePng, script: finder.script, click: findClick(42), wait: "synthid" });
   assert.deepEqual(asked, [42]);
-  assert.deepEqual(finderResult, media);
+  assert.deepEqual(finder.result, cdnMedia());
 });
-
 test("Chrome: find-media starts from the element context-target.js remembered", async () => {
-  const env = await loadBackground({ chrome: true });
   const el = { tag: "img" };
-  const media = { kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false };
-  let finder;
-  env.scriptHandler = (d) => {
-    if (!d.func) return [{}];
-    if (!finder) {
-      finder = d;
-      // Chrome's content scripts have no menus API.
-      const result = runInjected(d, {
-        browser: {},
-        SynthIDContextTarget: { take: () => el },
-        SynthIDResolve: { fromElement: (e) => (e === el ? media : null) },
-      });
-      return [{ result }];
-    }
-    return [{ result: undefined }];
-  };
-  env.fetchHandler = async () => pngResponse();
-  // Chrome's click info has no targetElementId.
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0 }, env.addTab(sourceTab()));
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.deepEqual(finder.args, [null]);
-  assert.equal(env.calls.fetch[0].url, CDN_PNG);
+  // Chrome's content scripts have no menus API, and its click info has no targetElementId.
+  const finder = finderScript(el, { browser: {}, SynthIDContextTarget: { take: () => el } });
+  await check(await run({ chrome: true, fetch: servePng, script: finder.script, click: findClick(), wait: "synthid" }),
+    { fetched: [CDN_PNG] });
+  assert.deepEqual(finder.call.args, [null]);
 });
-
-test("Chrome: find-media says nothing was found when no right-click was remembered", async () => {
-  const env = await loadBackground({ chrome: true });
-  env.scriptHandler = (d) => {
-    if (!d.func) return [{}];
-    const globals = {
-      browser: {},
-      SynthIDContextTarget: { take: () => null },
-      SynthIDResolve: { fromElement: () => assert.fail("no element") },
-    };
-    return [{ result: runInjected(d, globals) }];
-  };
-  const tab = env.addTab(sourceTab());
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0 }, tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
-  assert.equal(bannerCalls(env, 5)[0].args[0].message, "No image, video or audio found here.");
-  assert.equal(env.synthidTabs().length, 0);
-  assert.ok(!env.calls.executeScript.some((d) => (d.files || []).includes("src/content/picker.js")));
-});
-
-// Chrome's find-media script in a page where context-target.js never ran.
-function noTargetScript(onOther = () => [{ result: undefined }]) {
-  return (d) => {
-    if (d.func && d.args && d.args.length === 1 && d.args[0] === null) {
-      return [{ result: runInjected(d, { browser: {}, SynthIDResolve: { fromElement: () => assert.fail("no element") } }) }];
-    }
-    return d.func ? onOther(d) : [{}];
-  };
-}
-
+scenario("Chrome: find-media says nothing was found when no right-click was remembered", {
+  chrome: true, click: findClick(), wait: "notice",
+  script: runsInjected({ browser: {}, SynthIDContextTarget: { take: () => null }, SynthIDResolve: noElement }),
+}, { notice: { message: NOTHING_FOUND }, synthidTabs: 0 }, (env) => assert.ok(!injected(env, PICKER_JS)));
 test("Chrome: find-media starts pick mode when context-target.js isn't in the page", async () => {
-  const env = await loadBackground({ chrome: true });
-  env.scriptHandler = noTargetScript();
-  const tab = env.addTab(sourceTab());
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0 }, tab);
-  await waitFor(
-    () => env.calls.executeScript.find((d) => (d.files || []).includes("src/content/picker.js")),
-    "picker injection",
-  );
-  const picker = env.calls.executeScript.find((d) => (d.files || []).includes("src/content/picker.js"));
-  assert.deepEqual(picker.target, { tabId: tab.id, frameIds: [0] });
+  const env = await run({ chrome: true, script: noTargetScript(), click: findClick() });
+  const picker = await waitFor(() => injected(env, PICKER_JS), "picker injection");
+  assert.deepEqual(picker.target, { tabId: 5, frameIds: [0] });
   await tick();
-  assert.equal(bannerCalls(env, 5).length, 0);
+  await check(env, { banners: 0 });
 });
-
-test("Chrome: find-media shows the nothing-found notice when pick mode can't start either", async () => {
-  const env = await loadBackground({ chrome: true });
-  const handler = noTargetScript();
-  env.scriptHandler = (d) => {
-    if ((d.files || []).includes("src/content/picker.js")) throw new Error("Cannot access contents of the page");
-    return handler(d);
-  };
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0 }, env.addTab(sourceTab()));
-  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
-  assert.equal(bannerCalls(env, 5)[0].args[0].message, "No image, video or audio found here.");
-});
-
+scenario("Chrome: find-media shows the nothing-found notice when pick mode can't start either", {
+  chrome: true, click: findClick(), wait: "notice",
+  script: (d) =>
+    ((d.files || []).includes(PICKER_JS) ? rejects("Cannot access contents of the page") : noTargetScript()(d)),
+}, { notice: { message: NOTHING_FOUND } });
 test("Chrome: Check with SynthID on a blob: image uses the click's srcUrl when context-target.js isn't there", async () => {
-  const env = await loadBackground({ chrome: true });
+  const env = await run({ chrome: true });
   const blobUrl = "blob:https://example.com/1234";
-  const read = [];
-  env.scriptHandler = noTargetScript((d) => {
-    if (d.args && d.args[0] === blobUrl) {
-      read.push(d.args);
-      // An ArrayBuffer of the worker's own realm, as Chrome delivers it.
-      const bytes = new (vm.runInContext("Uint8Array", env.context))(PNG);
-      return [{ result: { ok: true, blob: bytes.buffer, type: "image/png" } }];
-    }
-    return [{ result: undefined }];
-  });
-  env.click(imageClick(blobUrl), env.addTab(sourceTab()));
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.deepEqual(read, [[blobUrl, true]]);
-  assert.equal(bannerCalls(env, 5).length, 0);
+  env.scriptHandler = noTargetScript((d) => [{ result: d.args?.[0] === blobUrl ? realmBlob(env) : undefined }]);
+  env.click(imageClick(blobUrl), env.source);
+  await waitSynthid(env);
+  const reads = env.calls.executeScript.filter((d) => d.args?.[0] === blobUrl);
+  assert.deepEqual(reads.map((d) => d.args), [[blobUrl, true]]);
+  await check(env, { banners: 0 });
 });
-
 test("Chrome: onInstalled loads context-target.js into the tabs that are already open", async () => {
   const env = await loadBackground({ chrome: true });
   env.addTab({ id: 1, active: false });
   env.addTab({ id: 2, url: "chrome://settings/" });
-  env.scriptHandler = (d) => {
-    if (d.target.tabId === 2) throw new Error("Cannot access a chrome:// URL");
-    return [{}];
-  };
+  env.scriptHandler = (d) => (d.target.tabId === 2 ? rejects("Cannot access a chrome:// URL") : [{}]);
   env.events.onInstalled.fire({ reason: "update" });
   await waitFor(() => env.calls.executeScript.length === 2, "two injections");
-  for (const [i, d] of env.calls.executeScript.entries()) {
-    assert.deepEqual(d.target, { tabId: i + 1, allFrames: true });
-    assert.deepEqual(d.files, ["src/content/context-target.js"]);
-  }
+  const files = ["src/content/context-target.js"];
+  env.calls.executeScript.forEach((d, i) => assertProps(d, { target: { tabId: i + 1, allFrames: true }, files }));
   await tick();
-  assert.equal(env.calls.consoleWarn.length, 0);
+  await check(env, { consoleWarn: 0 });
 });
-
 test("Firefox: onInstalled injects nothing into open tabs", async () => {
   const env = await loadBackground();
   env.addTab({ id: 1 });
-  env.events.onInstalled.fire({ reason: "update" });
-  await waitFor(() => env.calls.menusCreate.length === 2, "menus");
+  await installed(env, "update");
   await tick();
-  assert.equal(env.calls.executeScript.length, 0);
+  await check(env, { executeScript: 0 });
 });
-
-test("find-media on a page whose media is same-origin still works when the background fetch is unavailable", async () => {
-  const env = await loadBackground({ allSites: false, requestResult: false });
-  const media = { kind: "image", url: "https://example.com/a.png", isBlob: false, isMediaSource: false };
-  env.scriptHandler = (d) => {
-    if (!d.func) return [{}];
-    if (d.args && d.args[0] === 42) return [{ result: media }];
-    return [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png", url: media.url } }];
-  };
-  const tab = env.addTab(sourceTab());
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0, targetElementId: 42 }, tab);
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.equal(env.calls.fetch.length, 0);
-  assert.ok(!env.calls.tabsCreate.some((p) => p.url !== SYNTHID_URL));
-});
-
-test("find-media that finds nothing shows the nothing-found notice", async () => {
-  const env = await loadBackground();
-  env.scriptHandler = findMediaScript(null);
-  const tab = env.addTab(sourceTab());
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0 }, tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
-  const shown = bannerCalls(env, 5)[0].args[0];
-  assert.equal(shown.state, "info");
-  assert.match(shown.message, /No image, video or audio found/);
-  assert.equal(env.calls.tabsCreate.length, 0);
-});
-
+const sameOriginMedia = { kind: "image", url: SAME_ORIGIN_PNG, isBlob: false, isMediaSource: false };
+scenario("find-media on a page whose media is same-origin still works when the background fetch is unavailable", {
+  ...DECLINED, click: findClick(42), wait: "synthid",
+  script: (d) =>
+    (d.func ? [{ result: d.args?.[0] === 42 ? sameOriginMedia : pageBlob({ url: SAME_ORIGIN_PNG }) }] : [{}]),
+}, { fetch: 0 }, (env) => assert.ok(!env.calls.tabsCreate.some((p) => p.url !== SYNTHID_URL)));
+scenario("find-media that finds nothing shows the nothing-found notice",
+  { script: findMediaScript(null), click: findClick(), wait: "notice" },
+  { notice: { state: "info", message: NOTHING_FOUND }, tabsCreate: 0 });
 test("synthid:granted messages are ignored: there is no grant page any more", async () => {
-  const env = await loadBackground({ allSites: false, requestResult: false });
-  env.fetchHandler = async () => pngResponse();
-  const senders = [
-    { id: EXT_ID, url: EXT_BASE + "src/grant/grant.html", tab: { id: 999 } },
-    env.synthidSender(7),
-    { id: EXT_ID, url: "https://evil.example/", tab: { id: 7 } },
-    { id: EXT_ID, url: POPUP_URL },
-  ];
+  const env = await loadBackground(DECLINED);
+  env.fetchHandler = servePng;
+  const senders = [{ id: EXT_ID, url: EXT_BASE + "src/grant/grant.html", tab: { id: 999 } }, env.synthidSender(7),
+    { id: EXT_ID, url: "https://evil.example/", tab: { id: 7 } }, { id: EXT_ID, url: POPUP_URL }];
   for (const sender of senders) {
     assert.equal(await env.send({ type: "synthid:granted", requestId: "abc" }, sender), undefined);
   }
   assert.equal(env.events.onMessage.listeners.length, 1);
   await tick();
-  assert.equal(env.calls.fetch.length, 0);
-  assert.equal(env.calls.tabsCreate.length, 0);
-  assert.equal(env.calls.executeScript.length, 0);
-  assert.equal(env.calls.permissionsRequest.length, 0);
+  await check(env, { fetch: 0, tabsCreate: 0, executeScript: 0, permissionsRequest: 0 });
 });
+// The default fetch handler fails at the network level.
+scenario("a cross-origin network failure shows one notice and does not loop or request anything",
+  { click: cdnClick(), wait: "notice", ticks: 1 },
+  { notice: { message: /Couldn't download the file \(network error\)/ }, fetch: 1, permissionsRequest: 0, tabsCreate: 0,
+    banners: 1 });
 
-test("a cross-origin network failure shows one notice and does not loop or request anything", async () => {
-  const env = await loadBackground();
-  // Background fetch fails at the network level (default handler throws).
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "network error notice");
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /Couldn't download the file \(network error\)/);
-  await tick();
-  assert.equal(env.calls.fetch.length, 1);
-  assert.equal(env.calls.permissionsRequest.length, 0);
-  assert.equal(env.calls.tabsCreate.length, 0);
-  assert.equal(bannerCalls(env, 5).length, 1);
-});
-
-// ---------------------------------------------------------------------------
-// Toolbar picker
-
-function assertPickerInjected(env, tabId) {
-  assert.deepEqual(env.calls.executeScript[0].files, ["src/content/resolve.js", "src/content/picker.js"]);
-  assert.deepEqual(env.calls.executeScript[0].target, { tabId, frameIds: [0] });
-  assert.equal(env.calls.executeScript[0].injectImmediately, true);
-  assert.equal(typeof env.calls.executeScript[1].func, "function");
+// ---- Toolbar picker ----
+function assertPickerInjected(env, tabId = 5) {
+  const [inject, start] = env.calls.executeScript;
+  assertProps(inject, { files: ["src/content/resolve.js", PICKER_JS], target: { tabId, frameIds: [0] } });
+  assert.equal(inject.injectImmediately, true);
+  assert.equal(typeof start.func, "function");
 }
+const expectPicker = (env, what) => waitPicker(env, what).then(() => assertPickerInjected(env));
+const startPicker = (env, tabId) => fromPopup(env, { type: "synthid:startPicker", tabId });
 
 test("popup's Pick media button starts the picker; synthid:picked then resumes the check", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  const reply = await env.send({ type: "synthid:startPicker", tabId: tab.id }, { id: EXT_ID, url: POPUP_URL });
-  assert.deepEqual(reply, { ok: true });
-  assert.equal(env.calls.executeScript.length, 2);
-  assertPickerInjected(env, 5);
-
-  const media = { kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false };
-  const sender = { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 };
-  assert.equal(await env.send({ type: "synthid:picked", media }, sender), undefined);
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.equal((await getPending(env, env.synthidTabs()[0].id)).found, true);
+  const env = await run({ fetch: servePng });
+  assert.deepEqual(await startPicker(env, 5), { ok: true });
+  await check(env, { executeScript: 2 });
+  assertPickerInjected(env);
+  assert.equal(await pick(env, env.source, cdnMedia()), undefined);
+  env.synthid = await waitSynthid(env);
+  await check(env, { png: {} });
 });
-
 test("synthid:startPicker is refused unless it comes from the popup", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  for (const sender of [
-    { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 },
-    { id: EXT_ID, url: EXT_BASE + "src/options/options.html" },
-    { id: "other@ext", url: POPUP_URL },
-  ]) {
-    const reply = await env.send({ type: "synthid:startPicker", tabId: tab.id }, sender);
-    assert.notEqual(reply?.ok, true);
+  const env = await run();
+  const options = EXT_BASE + "src/options/options.html";
+  for (const sender of [pageSender(env.source), { id: EXT_ID, url: options }, { id: "other@ext", url: POPUP_URL }]) {
+    assert.notEqual((await env.send({ type: "synthid:startPicker", tabId: 5 }, sender))?.ok, true);
   }
-  assert.deepEqual(await env.send({ type: "synthid:startPicker" }, { id: EXT_ID, url: POPUP_URL }), { ok: false });
-  assert.equal(env.calls.executeScript.length, 0);
+  assert.deepEqual(await startPicker(env), { ok: false });
+  await check(env, { executeScript: 0 });
 });
-
 test("synthid:startPicker replies ok:false when the page blocks injection", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.scriptHandler = () => {
-    throw new Error("Missing host permission for the tab");
-  };
-  const reply = await env.send({ type: "synthid:startPicker", tabId: tab.id }, { id: EXT_ID, url: POPUP_URL });
-  assert.deepEqual(reply, { ok: false });
+  const env = await run({ script: () => rejects("Missing host permission for the tab") });
+  assert.deepEqual(await startPicker(env, 5), { ok: false });
 });
-
 test("the start-picker shortcut starts the picker in the given tab, or the active tab", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.events.commandsOnCommand.fire("start-picker", tab);
-  await waitFor(() => env.calls.executeScript.length === 2, "picker injection");
-  assertPickerInjected(env, 5);
-
+  const env = await run();
+  env.events.commandsOnCommand.fire("start-picker", env.source);
+  await expectPicker(env);
   env.calls.executeScript.length = 0;
   env.events.commandsOnCommand.fire("start-picker");
-  await waitFor(() => env.calls.executeScript.length === 2, "picker injection via active tab");
-  assertPickerInjected(env, 5);
-
+  await expectPicker(env, "picker injection via active tab");
   env.calls.executeScript.length = 0;
-  env.events.commandsOnCommand.fire("_execute_action", tab);
+  env.events.commandsOnCommand.fire("_execute_action", env.source);
   await tick();
-  assert.equal(env.calls.executeScript.length, 0);
+  await check(env, { executeScript: 0 });
 });
-
 test("start-picker shortcut with access revoked requests <all_urls> synchronously and still starts the picker", async () => {
-  const env = await loadBackground({ allSites: false, requestResult: false });
-  const tab = env.addTab(sourceTab());
-  env.inListener = true;
-  env.events.commandsOnCommand.fire("start-picker", tab);
-  const synchronousCalls = env.calls.permissionsRequest.length;
-  env.inListener = false;
-  assert.equal(synchronousCalls, 1, "permissions.request must be called before any await");
-  assert.equal(env.calls.permissionsRequest[0].synchronous, true);
-  assert.deepEqual(env.calls.permissionsRequest[0].perms, ALL_SITES_REQUEST);
-
-  // Declined, but pick mode is not blocked.
-  await waitFor(() => env.calls.executeScript.length === 2, "picker injection");
-  assertPickerInjected(env, 5);
-
+  const env = await run(DECLINED);
+  env.command("start-picker", env.source);
+  assertAccessRequested(env);
+  await expectPicker(env); // declined, but pick mode is not blocked
   // Also when the tab has to be looked up first (an await before injection).
-  env.calls.permissionsRequest.length = 0;
-  env.calls.executeScript.length = 0;
+  env.calls.permissionsRequest.length = env.calls.executeScript.length = 0;
   env.command("start-picker");
-  assert.equal(env.calls.permissionsRequest.length, 1);
-  assert.equal(env.calls.permissionsRequest[0].synchronous, true);
-  await waitFor(() => env.calls.executeScript.length === 2, "picker injection via active tab");
+  assertAccessRequested(env);
+  await waitPicker(env, "picker injection via active tab");
 });
-
 test("start-picker shortcut with access granted, and other commands, request nothing", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.command("start-picker", tab);
-  await waitFor(() => env.calls.executeScript.length === 2, "picker injection");
-  env.command("_execute_action", tab);
+  const env = await run();
+  env.command("start-picker", env.source);
+  await waitPicker(env);
+  env.command("_execute_action", env.source);
   await tick();
-  assert.equal(env.calls.permissionsRequest.length, 0);
-
-  const revoked = await loadBackground({ allSites: false });
-  revoked.command("_execute_action", revoked.addTab(sourceTab()));
+  await check(env, { permissionsRequest: 0 });
+  const revoked = await run(REVOKED);
+  revoked.command("_execute_action", revoked.source);
   await tick();
-  assert.equal(revoked.calls.permissionsRequest.length, 0);
+  await check(revoked, { permissionsRequest: 0 });
 });
+scenario("synthid:picked with nothing shows the nothing-found notice",
+  { pick: null, wait: "notice" }, { notice: { message: NOTHING_FOUND } });
 
-test("synthid:picked with nothing shows the nothing-found notice", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  await env.send({ type: "synthid:picked", media: null }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 });
-  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /No image, video or audio found/);
-});
-
-// ---------------------------------------------------------------------------
-// 9. Startup
-
+// ---- 9. Startup and concurrency ----
 test("onStartup recreates the menus and clears every pending record, disk and private", async () => {
   const env = await loadBackground();
-  env.fetchHandler = async () => pngResponse();
-  const normal = await seedPending(env, sourceTab({ id: 5 }));
-  // A second, private record held in memory.
-  const privateTab = env.addTab(sourceTab({ id: 6, incognito: true }));
-  env.click(imageClick(CDN_PNG), privateTab);
-  await waitFor(() => env.synthidTabs().length === 2, "second synthid tab");
-  const priv = env.synthidTabs()[1];
+  env.fetchHandler = servePng;
+  const normal = await seedPending(env, { id: 5 });
+  env.click(cdnClick(), env.addTab(sourceTab({ id: 6, incognito: true }))); // a private record, held in memory
+  const priv = await waitSynthid(env, 2);
   assert.equal((await diskRecords(env)).length, 1);
-  assert.equal((await getPending(env, priv.id)).found, true);
-
+  assert.equal((await pendingOf(env, priv)).found, true);
   env.events.onStartup.fire();
-  await waitFor(() => env.calls.menusCreate.length === 2, "menus recreated");
+  await waitMenus(env);
   assert.equal(env.calls.menusRemoveAll, 1);
   await waitFor(async () => (await diskRecords(env)).length === 0, "disk records cleared");
-  assert.deepEqual(await getPending(env, normal.id), { found: false });
-  assert.deepEqual(await getPending(env, priv.id), { found: false });
+  for (const tab of [normal, priv]) assert.deepEqual(await pendingOf(env, tab), { found: false });
 });
-
 test("loading the event page purges expired records but keeps fresh ones", async () => {
-  // Pre-populate the DB the way an earlier event-page run would have.
-  const env = makeEnv();
-  const seed = (id, createdAt) =>
-    new Promise((resolve, reject) => {
-      const r = env.indexedDB.open("synthid-check", 1);
-      r.onupgradeneeded = () => r.result.createObjectStore("pending", { keyPath: "tabId" });
-      r.onsuccess = () => {
-        const db = r.result;
-        const tx = db.transaction("pending", "readwrite");
-        tx.objectStore("pending").put({ tabId: id, createdAt, name: "x.png", type: "image/png", blob: new Blob([PNG]) });
-        tx.oncomplete = () => {
-          db.close();
-          resolve();
-        };
-        tx.onerror = () => reject(tx.error);
-      };
-    });
+  const env = makeEnv(); // pre-populate the DB the way an earlier event-page run would have
+  const seed = (tabId, createdAt) => withStore(env, "readwrite", (store) =>
+    store.put({ tabId, createdAt, name: "x.png", type: "image/png", blob: new Blob([PNG]) }));
   await seed(11, Date.now() - 60 * 60 * 1000);
   await seed(12, Date.now());
-  for (const rel of SCRIPTS) {
-    const file = path.join(ROOT, rel);
-    new vm.Script(fs.readFileSync(file, "utf8"), { filename: file }).runInContext(env.context);
-  }
+  runBackground(env);
   await waitFor(async () => (await diskRecords(env)).map((r) => r.tabId).join() === "12", "expired purged");
 });
 
-// ---------------------------------------------------------------------------
-// More acquire paths
-
-test("a blob: image from the picker is read inside the source frame", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.scriptHandler = (d) => {
-    if (d.files) return [{}];
-    return [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png" } }];
-  };
-  const media = { kind: "image", url: "blob:https://example.com/abc", isBlob: true, isMediaSource: false };
-  await env.send({ type: "synthid:picked", media }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 });
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  const read = env.calls.executeScript.find((d) => d.func);
-  assert.deepEqual(read.target, { tabId: 5, frameIds: [0] });
-  assert.deepEqual(read.args, ["blob:https://example.com/abc", false]);
-  assert.equal(env.calls.fetch.length, 0);
-  const reply = await getPending(env, env.synthidTabs()[0].id);
-  assert.equal(reply.sourceUrl, PAGE_URL);
-  assert.equal(reply.name, "synthid-check.png");
-  assert.deepEqual(await bytesOf(reply.blob), Array.from(PNG));
-});
-
+// ---- More acquire paths ----
+scenario("a blob: image from the picker is read inside the source frame",
+  { script: blobRead(), pick: blobMedia("blob:https://example.com/abc"), wait: "synthid" },
+  { func: { target: { tabId: 5, frameIds: [0] }, args: ["blob:https://example.com/abc", false] }, fetch: 0,
+    png: { sourceUrl: PAGE_URL, name: "synthid-check.png" } });
 test("Chrome: a blob: image is read in the frame as bytes, since executeScript can't return a Blob", async () => {
-  const env = await loadBackground({ chrome: true });
-  const tab = env.addTab(sourceTab());
-  env.scriptHandler = (d) => {
-    if (d.files) return [{}];
-    // An ArrayBuffer of the worker's own realm, as Chrome delivers it.
-    const bytes = new (vm.runInContext("Uint8Array", env.context))(PNG);
-    return [{ result: { ok: true, blob: bytes.buffer, type: "image/png" } }];
-  };
-  const media = { kind: "image", url: "blob:https://example.com/abc", isBlob: true, isMediaSource: false };
-  await env.send({ type: "synthid:picked", media }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 });
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  const read = env.calls.executeScript.find((d) => d.func);
-  assert.deepEqual(read.args, ["blob:https://example.com/abc", true]);
-  const reply = await getPending(env, env.synthidTabs()[0].id);
+  const env = await run({ chrome: true });
+  env.scriptHandler = (d) => (d.files ? [{}] : [{ result: realmBlob(env) }]);
+  await pick(env, env.source, blobMedia("blob:https://example.com/abc"));
+  const reply = await pendingOf(env, await waitSynthid(env));
+  assert.deepEqual(funcCall(env).args, ["blob:https://example.com/abc", true]);
   assert.equal(reply.blob.type, "image/png");
-  assert.deepEqual(await bytesOf(reply.blob), Array.from(PNG));
+  await assertPng(reply);
 });
-
 test("an unreadable blob: video and a MediaSource video both get the streaming notice", async () => {
+  const script = (d) => (d.files ? [{}] : [{ result: { ok: false, error: "TypeError: failed" } }]);
   for (const media of [
     { kind: "video", url: "blob:https://example.com/v", isBlob: true, isMediaSource: false },
     { kind: "video", url: "https://example.com/v.mp4", isBlob: false, isMediaSource: true },
   ]) {
-    const env = await loadBackground();
-    const tab = env.addTab(sourceTab());
-    env.scriptHandler = (d) => (d.files ? [{}] : [{ result: { ok: false, error: "TypeError: failed" } }]);
-    await env.send({ type: "synthid:picked", media }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 });
-    await waitFor(() => bannerCalls(env, 5).length === 1, "streaming notice");
-    assert.match(bannerCalls(env, 5)[0].args[0].message, /streaming video/);
-    assert.equal(bannerCalls(env, 5)[0].args[0].state, "warn");
-    assert.equal(env.calls.tabsCreate.length, 0);
+    const env = await run({ script, pick: media, wait: "notice" });
+    await check(env, { notice: { message: /streaming video/, state: "warn" }, tabsCreate: 0 });
   }
 });
-
-test("a file that streams past the size cap without content-length is aborted", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async (url, init) => ({
-    ok: true,
-    status: 200,
-    url,
+scenario("a file that streams past the size cap without content-length is aborted", {
+  click: cdnClick(), wait: "notice", fetch: async (url, init) => ({ ok: true, status: 200, url, signal: init.signal,
     headers: { get: (n) => (n.toLowerCase() === "content-type" ? "image/png" : null) },
-    body: {
-      getReader: () => ({
-        read: async () => ({ done: false, value: { byteLength: 150 * 1024 * 1024 } }),
-      }),
-    },
-    signal: init.signal,
-  });
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "too large notice");
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /larger than 200 MB/);
-  assert.equal(env.calls.tabsCreate.length, 0);
-  assert.equal(env.calls.fetch[0].init.signal.aborted, true);
-});
-
-test("when the background fetch fails, the same-origin page fetch is the fallback", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async () => {
-    throw new TypeError("NetworkError");
-  };
-  env.scriptHandler = (d) =>
-    d.func
-      ? [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png", url: "https://example.com/a.png" } }]
-      : [{}];
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick("https://example.com/a.png"), tab);
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.equal(env.calls.fetch.length, 1);
-  assert.equal((await getPending(env, env.synthidTabs()[0].id)).found, true);
-});
-
-test("a cross-origin image whose background fetch fails shows an error and opens nothing", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "error notice");
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /Couldn't download the file/);
-  assert.equal(env.calls.tabsCreate.length, 0);
-});
-
+    body: { getReader: () => ({ read: async () => ({ done: false, value: { byteLength: 150 * 1024 * 1024 } }) }) } }),
+}, { notice: { message: /larger than 200 MB/ }, tabsCreate: 0 },
+(env) => assert.equal(env.calls.fetch[0].init.signal.aborted, true));
+scenario("when the background fetch fails, the same-origin page fetch is the fallback",
+  { fetch: () => Promise.reject(new TypeError("NetworkError")), ...sameOriginCheck(), wait: "synthid" },
+  { fetch: 1, png: {} });
+scenario("a cross-origin image whose background fetch fails shows an error and opens nothing",
+  { click: cdnClick(), wait: "notice" }, { notice: { message: /Couldn't download the file/ }, tabsCreate: 0 });
 test("find-media on a restricted page (executeScript throws) says nothing was found", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
   let n = 0;
-  env.scriptHandler = (d) => {
-    if (d.files && d.files[0] === "src/content/banner.js") return [{}];
-    if (d.args && d.args[0] && d.args[0].message) return [{}];
+  const script = (d) => {
+    if (d.files?.[0] === "src/content/banner.js" || d.args?.[0]?.message) return [{}];
     n++;
     throw new Error("Missing host permission for the tab");
   };
-  env.click({ menuItemId: "find-media", pageUrl: PAGE_URL, frameId: 0 }, tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
+  await check(await run({ script, click: findClick(), wait: "notice" }), { notice: { message: NOTHING_FOUND } });
   assert.ok(n >= 1);
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /No image, video or audio found/);
 });
-
 test("a slow download shows the working notice, then hides it once synthid.com is opened", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = () => new Promise((resolve) => setTimeout(() => resolve(pngResponse()), 1000));
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "working notice", 2000);
-  assert.equal(bannerCalls(env, 5)[0].args[0].state, "working");
-  assert.equal(env.createdTabs.length, 0);
+  const env = await run({ fetch: () => sleep(1000).then(() => pngResponse()), click: cdnClick() });
+  assert.equal((await waitNotice(env, "working notice", 2000)).state, "working");
+  await check(env, { createdTabs: 0 });
   await waitFor(() => env.createdTabs.length === 1, "synthid tab", 3000);
-  // hideBanner hides only the banner its notices own ("notice"), not synthid.com's.
-  await waitFor(
-    () => env.calls.executeScript.some((d) => d.target.tabId === 5 && d.func && d.args?.length === 1 && d.args[0] === "notice"),
-    "banner hidden",
-  );
+  await waitFor(() => env.calls.executeScript.some((d) => d.target.tabId === 5 && d.func && d.args?.length === 1 && d.args[0] === "notice"), "banner hidden");
   assert.equal(bannerCalls(env, 5)[0].args[0].owner, "notice");
 });
-
 test("a fast download never shows the working notice", async () => {
-  const env = await loadBackground();
-  env.fetchHandler = async () => pngResponse();
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-  await new Promise((r) => setTimeout(r, 1000));
-  assert.equal(env.calls.executeScript.length, 0);
+  const env = await run({ fetch: servePng, click: cdnClick(), wait: "created" });
+  await sleep(1000);
+  await check(env, { executeScript: 0 });
 });
-
-// ---------------------------------------------------------------------------
-// Concurrency
-
 test("onInstalled and onStartup firing together do not create duplicate menu items", async () => {
   const env = await loadBackground();
   env.events.onInstalled.fire({ reason: "update" });
   env.events.onStartup.fire();
   await waitFor(() => env.calls.menusRemoveAll >= 1, "menus rebuilt");
-  await tick();
-  await tick();
+  await ticks(2);
   assert.deepEqual(env.calls.menusDuplicate, []);
   assert.deepEqual([...env.menuIds].sort(), ["check-media", "find-media"]);
 });
-
 test("two overlapping checks: each synthid tab can read its own file even if the other finished first", async () => {
   const env = await loadBackground();
-  const tabA = env.addTab(sourceTab({ id: 5 }));
-  const tabB = env.addTab(sourceTab({ id: 6, index: 4 }));
-  const dataA = "data:image/png;base64," + Buffer.from(PNG).toString("base64");
+  const [tabA, tabB] = [env.addTab(sourceTab({ id: 5 })), env.addTab(sourceTab({ id: 6, index: 4 }))];
   const other = Uint8Array.from([0x89, 0x50, 0x4e, 0x47, 9, 9, 9]);
-  const dataB = "data:image/png;base64," + Buffer.from(other).toString("base64");
-
   // tabs.create for the first check is slow to resolve; the new tab already exists,
   // and its content script asks for the file in the meantime.
   let releaseA;
-  const gateA = new Promise((resolve) => (releaseA = resolve));
-  env.createDelay = (n) => (n === 1 ? gateA : undefined);
-
-  env.click(imageClick(dataA), tabA);
-  await waitFor(() => env.createdTabs.length === 1, "first synthid tab");
-  const idA = env.createdTabs[0].id;
-  env.click(imageClick(dataB, { pageUrl: PAGE_URL }), tabB);
-  await waitFor(() => env.createdTabs.length === 2, "second synthid tab");
-  const idB = env.createdTabs[1].id;
-
-  const earlyA = getPending(env, idA); // asked while A's put() has not happened yet
-  const earlyB = getPending(env, idB);
-  // Long enough for an unfixed background to answer A with found:false.
-  await new Promise((resolve) => setTimeout(resolve, 100));
+  env.createDelay = (n) => (n === 1 ? new Promise((resolve) => (releaseA = resolve)) : undefined);
+  env.click(imageClick(dataUrl(PNG)), tabA);
+  const synthidA = await waitCreated(env);
+  env.click(imageClick(dataUrl(other), { pageUrl: PAGE_URL }), tabB);
+  const synthidB = await waitCreated(env, 2);
+  // A is asked while its put() has not happened yet.
+  const [earlyA, earlyB] = [pendingOf(env, synthidA), pendingOf(env, synthidB)];
+  await sleep(100); // long enough for an unfixed background to answer A with found:false
   releaseA();
-  const replyB = await earlyB;
-  assert.equal(replyB.found, true);
-  assert.deepEqual(await bytesOf(replyB.blob), Array.from(other));
-
-  const replyA = await earlyA;
-  assert.equal(replyA.found, true, "the first tab's file must not be reported missing");
-  assert.deepEqual(await bytesOf(replyA.blob), Array.from(PNG));
+  await assertPng(await earlyB, {}, other);
+  await assertPng(await earlyA); // the first tab's file must not be reported missing
 });
 
-// ---------------------------------------------------------------------------
-// Drop zone
-
-const DROP_ZONE_DEFINITION = {
-  id: "drop-zone",
-  matches: ["<all_urls>"],
-  excludeMatches: [SYNTHID_PATTERN],
-  js: ["src/content/resolve.js", "src/content/dropzone.js"],
-  allFrames: true,
-  runAt: "document_start",
-};
+// ---- Drop zone and other messages ----
+async function registered(opts) {
+  const env = await loadBackground(opts);
+  await waitRegistered(env);
+  return env;
+}
+const setDropZone = (env, newValue, change = { newValue }) =>
+  (env.syncStorage.dropZone = newValue, env.events.storageOnChanged.fire({ dropZone: change }, "sync"));
 
 test("drop zone: registered on load with the exact definition by default", async () => {
-  const env = await loadBackground();
-  await waitFor(() => env.registeredScripts.size === 1, "registration");
+  const env = await registered();
   assert.deepEqual([...env.registeredScripts.values()], [DROP_ZONE_DEFINITION]);
-  assert.deepEqual(env.scriptingLog.filter((x) => x !== "get"), ["register"]);
+  assert.deepEqual(changesLog(env), ["register"]);
 });
-
 test("drop zone: the registered files exist", async () => {
-  const env = await loadBackground();
-  await waitFor(() => env.registeredScripts.size === 1, "registration");
+  const env = await registered();
   for (const f of env.registeredScripts.get("drop-zone").js) assert.ok(fs.existsSync(path.join(ROOT, f)), f);
 });
-
 test("drop zone: not registered when the setting is off", async () => {
-  const env = await loadBackground({ syncStorage: { dropZone: false } });
+  const env = await loadBackground(DROP_ZONE_OFF);
   await tick();
   assert.equal(env.registeredScripts.size, 0);
-  assert.deepEqual(env.scriptingLog.filter((x) => x !== "get"), []);
+  assert.deepEqual(changesLog(env), []);
 });
-
 test("drop zone: storage changes register and unregister it", async () => {
-  const env = await loadBackground({ syncStorage: { dropZone: false } });
+  const env = await loadBackground(DROP_ZONE_OFF);
   assert.equal(env.registeredScripts.size, 0);
-
-  env.syncStorage.dropZone = true;
-  env.events.storageOnChanged.fire({ dropZone: { oldValue: false, newValue: true } }, "sync");
-  await waitFor(() => env.registeredScripts.size === 1, "registration after enabling");
+  setDropZone(env, true, { oldValue: false, newValue: true });
+  await waitRegistered(env, 1, "registration after enabling");
   assert.deepEqual([...env.registeredScripts.values()], [DROP_ZONE_DEFINITION]);
-
-  env.syncStorage.dropZone = false;
-  env.events.storageOnChanged.fire({ dropZone: { oldValue: true, newValue: false } }, "sync");
-  await waitFor(() => env.registeredScripts.size === 0, "unregistration after disabling");
-  assert.equal(env.calls.consoleWarn.length, 0);
+  setDropZone(env, false, { oldValue: true, newValue: false });
+  await waitRegistered(env, 0, "unregistration after disabling");
+  await check(env, { consoleWarn: 0 });
 });
-
 test("drop zone: unrelated storage changes and other areas are ignored", async () => {
-  const env = await loadBackground();
-  await waitFor(() => env.registeredScripts.size === 1, "registration");
+  const env = await registered();
   env.syncStorage.dropZone = false;
   env.events.storageOnChanged.fire({ openInForeground: { newValue: false } }, "sync");
   env.events.storageOnChanged.fire({ dropZone: { newValue: false } }, "local");
-  await tick();
-  await tick();
+  await ticks(2);
   assert.equal(env.registeredScripts.size, 1);
 });
-
 test("drop zone: enabling when already registered does not register twice or warn", async () => {
-  const env = await loadBackground();
-  await waitFor(() => env.registeredScripts.size === 1, "registration");
+  const env = await registered();
   env.events.storageOnChanged.fire({ dropZone: { oldValue: true, newValue: true } }, "sync");
-  await tick();
-  await tick();
-  assert.equal(env.scriptingLog.filter((x) => x === "register").length, 1);
-  assert.equal(env.calls.consoleWarn.length, 0);
+  await ticks(2);
+  assert.equal(logCount(env, "register"), 1);
+  await check(env, { consoleWarn: 0 });
 });
-
 test("drop zone: onInstalled refreshes an already registered script with updateContentScripts", async () => {
-  const env = await loadBackground();
-  await waitFor(() => env.registeredScripts.size === 1, "registration");
+  const env = await registered();
   // Simulate a stale definition left over from the previous version.
   env.registeredScripts.set("drop-zone", { ...DROP_ZONE_DEFINITION, js: ["src/content/old.js"] });
   env.events.onInstalled.fire({ reason: "update" });
   await waitFor(() => env.scriptingLog.includes("update"), "update");
   await tick();
   assert.deepEqual([...env.registeredScripts.values()], [DROP_ZONE_DEFINITION]);
-  assert.equal(env.scriptingLog.filter((x) => x === "register").length, 1);
+  assert.equal(logCount(env, "register"), 1);
 });
-
 test("drop zone: onInstalled registers it when not yet registered, and leaves it off when disabled", async () => {
-  const env = await loadBackground({ syncStorage: { dropZone: false } });
+  const env = await loadBackground(DROP_ZONE_OFF);
   env.events.onInstalled.fire({ reason: "install" });
-  await tick();
-  await tick();
+  await ticks(2);
   assert.equal(env.registeredScripts.size, 0);
-
   env.syncStorage.dropZone = true;
   env.events.onInstalled.fire({ reason: "update" });
-  await waitFor(() => env.registeredScripts.size === 1, "registration");
+  await waitRegistered(env);
   assert.equal(env.scriptingLog.includes("update"), false);
 });
-
 test("drop zone: overlapping syncs register it only once", async () => {
   const env = makeEnv();
   let release;
-  const gate = new Promise((r) => (release = r));
+  const gate = new Promise((resolve) => (release = resolve));
   env.registryDelay = () => gate;
-  for (const rel of SCRIPTS) {
-    const file = path.join(ROOT, rel);
-    new vm.Script(fs.readFileSync(file, "utf8"), { filename: file }).runInContext(env.context);
-  }
+  runBackground(env);
   // The load-time sync is stuck in its registry lookup; pile more on top.
   env.events.onInstalled.fire({ reason: "install" });
-  env.events.storageOnChanged.fire({ dropZone: { newValue: true } }, "sync");
-  env.events.storageOnChanged.fire({ dropZone: { newValue: true } }, "sync");
+  for (let i = 0; i < 2; i++) env.events.storageOnChanged.fire({ dropZone: { newValue: true } }, "sync");
   await tick();
-  assert.equal(env.scriptingLog.filter((x) => x === "get").length, 1, "later syncs wait for the first");
+  assert.equal(logCount(env, "get"), 1, "later syncs wait for the first");
   release();
-  await waitFor(() => env.registeredScripts.size === 1, "registration");
-  for (let i = 0; i < 10; i++) await tick();
-  assert.equal(env.scriptingLog.filter((x) => x === "register").length, 1);
-  assert.equal(env.registeredScripts.size, 1);
-  assert.equal(env.calls.consoleWarn.length, 0, JSON.stringify(env.calls.consoleWarn));
+  await waitRegistered(env);
+  await ticks(10);
+  await check(env, { registers: 1, registered: 1, consoleWarn: 0 });
 });
-
 test("drop zone: a failing registration is logged and later syncs still work", async () => {
-  const env = await loadBackground({ syncStorage: { dropZone: false } });
+  const env = await loadBackground(DROP_ZONE_OFF);
   const original = env.browser.scripting.registerContentScripts;
-  env.browser.scripting.registerContentScripts = async () => {
-    throw new Error("boom");
-  };
-  env.syncStorage.dropZone = true;
-  env.events.storageOnChanged.fire({ dropZone: { newValue: true } }, "sync");
+  env.browser.scripting.registerContentScripts = () => Promise.reject(new Error("boom"));
+  setDropZone(env, true);
   await waitFor(() => env.calls.consoleWarn.length === 1, "warning");
   env.browser.scripting.registerContentScripts = original;
-  env.events.storageOnChanged.fire({ dropZone: { newValue: true } }, "sync");
-  await waitFor(() => env.registeredScripts.size === 1, "registration");
+  setDropZone(env, true);
+  await waitRegistered(env);
 });
-
 test("synthid:dropped opens synthid.com with the dropped file", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.fetchHandler = async () => pngResponse();
-  const media = { kind: "image", url: CDN_PNG, isBlob: false, isMediaSource: false };
-  assert.equal(await env.send({ type: "synthid:dropped", media }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 }), undefined);
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.equal(env.calls.fetch[0].url, CDN_PNG);
-  const reply = await getPending(env, env.synthidTabs()[0].id);
-  assert.equal(reply.found, true);
-  assert.equal(reply.sourceUrl, CDN_PNG);
-  assert.equal(reply.name, "cat.png");
-  assert.deepEqual(await bytesOf(reply.blob), Array.from(PNG));
+  const env = await run({ fetch: servePng });
+  assert.equal(await drop(env, cdnMedia(), pageSender(env.source)), undefined);
+  env.synthid = await waitSynthid(env);
+  await check(env, { fetched: [CDN_PNG], png: { sourceUrl: CDN_PNG, name: "cat.png" } });
 });
-
 test("synthid:dropped reads a blob: image in the frame that sent it", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.scriptHandler = (d) => {
-    if (d.files) return [{}];
-    return [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png" } }];
-  };
-  const media = { kind: "image", url: "blob:https://ads.example.net/abc", isBlob: true, isMediaSource: false };
-  const frameUrl = "https://ads.example.net/frame";
-  await env.send({ type: "synthid:dropped", media }, { id: EXT_ID, url: frameUrl, tab, frameId: 7 });
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  const read = env.calls.executeScript.find((d) => d.func);
-  assert.deepEqual(read.target, { tabId: 5, frameIds: [7] });
-  assert.deepEqual(read.args, ["blob:https://ads.example.net/abc", false]);
-  assert.equal(env.calls.fetch.length, 0);
-  const reply = await getPending(env, env.synthidTabs()[0].id);
-  assert.deepEqual(await bytesOf(reply.blob), Array.from(PNG));
+  const env = await run({ script: blobRead() });
+  await drop(env, blobMedia("blob:https://ads.example.net/abc"),
+    pageSender(env.source, { url: "https://ads.example.net/frame", frameId: 7 }));
+  env.synthid = await waitSynthid(env);
+  const func = { target: { tabId: 5, frameIds: [7] }, args: ["blob:https://ads.example.net/abc", false] };
+  await check(env, { func, fetch: 0, png: {} });
 });
-
 test("synthid:dropped without a frameId defaults to the top frame", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.scriptHandler = (d) => {
-    if (d.files) return [{}];
-    return [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png" } }];
-  };
-  const media = { kind: "image", url: "blob:https://example.com/abc", isBlob: true, isMediaSource: false };
-  await env.send({ type: "synthid:dropped", media }, { id: EXT_ID, url: PAGE_URL, tab });
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.deepEqual(env.calls.executeScript.find((d) => d.func).target, { tabId: 5, frameIds: [0] });
+  const env = await run({ script: blobRead() });
+  await drop(env, blobMedia("blob:https://example.com/abc"), { id: EXT_ID, url: PAGE_URL, tab: env.source });
+  await waitSynthid(env);
+  await check(env, { func: { target: { tabId: 5, frameIds: [0] } } });
 });
-
 test("synthid:dropped with no media sends no notice and opens nothing", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  for (const media of [null, undefined, {}, { url: "" }, { url: 5 }]) {
-    await env.send({ type: "synthid:dropped", media }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 });
-  }
-  await env.send({ type: "synthid:dropped", media: { kind: "image", url: CDN_PNG } }, { id: EXT_ID, url: PAGE_URL, frameId: 0 });
-  for (let i = 0; i < 5; i++) await tick();
-  assert.equal(bannerCalls(env, 5).length, 0);
-  assert.equal(env.calls.executeScript.length, 0);
-  assert.equal(env.calls.tabsCreate.length, 0);
-  assert.equal(env.calls.fetch.length, 0);
+  const env = await run();
+  for (const media of [null, undefined, {}, { url: "" }, { url: 5 }]) await drop(env, media, pageSender(env.source));
+  await drop(env, { kind: "image", url: CDN_PNG }, { id: EXT_ID, url: PAGE_URL, frameId: 0 });
+  await ticks(5);
+  await check(env, { banners: 0, executeScript: 0, tabsCreate: 0, fetch: 0 });
 });
-
-const OPTIONS_URL = EXT_BASE + "src/options/options.html";
-
 test("synthid:syncDropZone from the popup re-syncs the registration and replies ok", async () => {
-  const env = await loadBackground({ syncStorage: { dropZone: false } });
+  const env = await loadBackground(DROP_ZONE_OFF);
   assert.equal(env.registeredScripts.size, 0);
   env.syncStorage.dropZone = true;
-  const reply = await env.send({ type: "synthid:syncDropZone" }, { id: EXT_ID, url: POPUP_URL + "?x=1" });
-  assert.deepEqual(reply, { ok: true });
+  assert.deepEqual(await fromPopup(env, { type: "synthid:syncDropZone" }, POPUP_URL + "?x=1"), { ok: true });
   assert.equal(env.registeredScripts.size, 1, "registered by the time the reply arrives");
-
   env.syncStorage.dropZone = false;
-  assert.deepEqual(await env.send({ type: "synthid:syncDropZone" }, { id: EXT_ID, url: POPUP_URL }), { ok: true });
+  assert.deepEqual(await fromPopup(env, { type: "synthid:syncDropZone" }), { ok: true });
   assert.equal(env.registeredScripts.size, 0);
 });
-
 test("synthid:syncDropZone from any other sender is refused and changes nothing", async () => {
-  const env = await loadBackground({ syncStorage: { dropZone: false } });
+  const env = await run(DROP_ZONE_OFF);
   env.syncStorage.dropZone = true;
-  const tab = env.addTab(sourceTab());
-  for (const sender of [
-    { id: EXT_ID, url: OPTIONS_URL },
-    { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 },
-    { id: EXT_ID, url: "https://evil.example/src/popup/popup.html" },
-    { id: EXT_ID, url: "https://evil.example/" + "src/options/options.html" },
-    { id: EXT_ID },
-  ]) {
+  const senders = [{ id: EXT_ID, url: EXT_BASE + "src/options/options.html" }, pageSender(env.source),
+    ...["popup/popup.html", "options/options.html"].map((p) => ({ id: EXT_ID, url: "https://evil.example/src/" + p })),
+    { id: EXT_ID }];
+  for (const sender of senders) {
     assert.deepEqual(await env.send({ type: "synthid:syncDropZone" }, sender), { ok: false });
   }
   await tick();
-  assert.equal(env.registeredScripts.size, 0);
-  assert.deepEqual(env.scriptingLog.filter((x) => x !== "get"), []);
+  await check(env, { registered: 0 });
+  assert.deepEqual(changesLog(env), []);
 });
-
-test("other notices carry no actions", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  env.fetchHandler = async () => new Response("x", { status: 500 });
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
-  assert.deepEqual(bannerCalls(env, 5)[0].args[0].actions, []);
-});
-
+scenario("other notices carry no actions",
+  { fetch: async () => new Response("x", { status: 500 }), click: cdnClick(), wait: "notice" },
+  { notice: { actions: [] } });
 test("synthid:openSettings is gone: unknown message, nothing happens", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  assert.equal(await env.send({ type: "synthid:openSettings" }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 }), undefined);
+  const env = await run();
+  assert.equal(await env.send({ type: "synthid:openSettings" }, pageSender(env.source)), undefined);
   assert.equal(env.calls.openOptionsPage, undefined);
 });
-
 test("manifest has no options page and every file it references exists", () => {
   assert.equal("options_ui" in MANIFEST, false);
-  const files = [
-    ...MANIFEST.background.scripts,
-    ...MANIFEST.content_scripts.flatMap((c) => [...(c.js || []), ...(c.css || [])]),
-    MANIFEST.action.default_popup,
-    MANIFEST.action.default_icon,
-    ...Object.values(MANIFEST.icons),
-  ];
+  const files = [...MANIFEST.background.scripts, MANIFEST.action.default_popup, MANIFEST.action.default_icon,
+    ...MANIFEST.content_scripts.flatMap((c) => [...(c.js || []), ...(c.css || [])]), ...Object.values(MANIFEST.icons)];
   assert.ok(files.length >= 8);
   for (const f of files) assert.ok(fs.existsSync(path.join(ROOT, f)), f);
 });
 
-// ---------------------------------------------------------------------------
-// Invariant regressions
+// ---- Invariant regressions ----
+const inContext = (env, expr) => vm.runInContext(expr, env.context);
+const seedDisk = (env, rec) => env.context.SynthIDPending.put(rec);
 
-function inContext(env, expr) {
-  return vm.runInContext(expr, env.context);
-}
-
-// Seeds a disk record, bypassing the background's Pending (memory and in-flight copies).
-// Goes through SynthIDPending, the store's only writer: it keeps the set of known keys.
-function seedDisk(env, record) {
-  return env.context.SynthIDPending.put(record);
-}
-
-test("notices are shown and hidden as the banner's \"notice\" owner (X6)", async () => {
-  const env = await loadBackground();
-  const tab = env.addTab(sourceTab());
-  await env.send({ type: "synthid:picked", media: null }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 });
-  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
-  assert.equal(bannerCalls(env, 5)[0].args[0].owner, "notice");
-
-  // The injected hide passes the owner, and ignores a page element posing as the banner.
+test('notices are shown and hidden as the banner\'s "notice" owner (X6)', async () => {
+  const env = await run({ pick: null, wait: "notice" });
+  assert.equal(env.notice.owner, "notice");
   inContext(env, "hideNotice(5)");
   const hide = await waitFor(() => env.calls.executeScript.find((d) => d.func && d.args?.[0] === "notice"), "hide");
   const hidden = [];
   runInjected(hide, { SynthIDBanner: { hide: (o) => hidden.push(o) }, Object });
   assert.deepEqual(hidden, ["notice"]);
-  const fake = Object.assign(() => {}, { hide: () => hidden.push("fake") }); // e.g. <embed name=SynthIDBanner>
-  runInjected(hide, { SynthIDBanner: fake });
+  runInjected(hide, { SynthIDBanner: Object.assign(() => {}, { hide: () => hidden.push("fake") }) });
   assert.deepEqual(hidden, ["notice"]);
 });
-
 test("a site-access refresh that resolves late can't undo a newer grant (B1)", async () => {
-  const env = await loadBackground();
-  const answers = [];
+  const env = await loadBackground(), answers = [];
   env.browser.permissions.getAll = () => {
     const origins = [...env.granted];
-    return new Promise((resolve) => answers.push(() => resolve({ permissions: [], origins })));
+    return new Promise((r) => answers.push(() => r({ permissions: [], origins })));
   };
-  env.granted.delete(ALL_URLS);
-  env.events.permissionsOnRemoved.fire({ origins: [ALL_URLS] }); // refresh A: sees "revoked"
-  env.granted.add(ALL_URLS);
-  env.events.permissionsOnAdded.fire({ origins: [ALL_URLS] }); // refresh B: sees "granted"
+  env.granted.delete(ALL_URLS); env.events.permissionsOnRemoved.fire({ origins: [ALL_URLS] });
+  env.granted.add(ALL_URLS); env.events.permissionsOnAdded.fire({ origins: [ALL_URLS] });
   assert.equal(answers.length, 2);
-  answers[1]();
-  await tick();
-  answers[0](); // the stale "revoked" answer arrives last
-  await tick();
+  answers[1](); await tick(); answers[0](); await tick();
   assert.equal(inContext(env, "siteAccess.all"), true);
-
-  // Not "revoked": a click needs no permission prompt.
-  env.fetchHandler = async () => pngResponse();
-  env.click(imageClick(CDN_PNG), env.addTab(sourceTab()));
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-  assert.equal(env.calls.permissionsRequest.length, 0);
+  env.fetchHandler = servePng; env.click(cdnClick(), env.addTab(sourceTab()));
+  await waitSynthid(env); assert.equal(env.calls.permissionsRequest.length, 0);
 });
-
 test("an older, overlapping check in the same tab can't clobber the newer one's notice (B4b)", async () => {
-  const env = await loadBackground();
   const SLOW = "https://cdn.example.com/slow.png";
-  env.fetchHandler = (url) =>
-    url === SLOW
-      ? new Promise((resolve) => setTimeout(() => resolve(new Response("gone", { status: 404 })), 1200))
-      : Promise.resolve(pngResponse());
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick(SLOW), tab);
-  await tick();
-  env.click(imageClick(CDN_PNG), tab);
-  await waitFor(() => env.synthidTabs().length === 1, "synthid tab for the newer check");
-  // The slow check passes its "working" delay and then fails; both stay silent.
-  await new Promise((r) => setTimeout(r, 1500));
+  const env = await run({ fetch: (u) => u === SLOW ? sleep(1200).then(() => new Response("gone", { status: 404 })) : Promise.resolve(pngResponse()) });
+  env.click(imageClick(SLOW), env.source); await tick();
+  env.click(cdnClick(), env.source); await waitSynthid(env);
+  await sleep(1500);
   assert.deepEqual(bannerCalls(env, 5).map((d) => d.args[0].message), []);
   assert.ok(env.calls.consoleWarn.some((a) => /superseded/.test(a[0])));
-
-  // A third check after both finished is current again and does report.
-  env.click(imageClick(SLOW), tab);
+  env.click(imageClick(SLOW), env.source);
   await waitFor(() => bannerCalls(env, 5).some((d) => /\(404\)/.test(d.args[0].message)), "404 notice", 4000);
 });
-
 test("synthid:syncDropZone reports a failed registration as ok: false (B9)", async () => {
-  const env = await loadBackground();
-  await tick();
-  env.registeredScripts.clear();
-  env.browser.scripting.registerContentScripts = async () => {
-    throw new Error("registration failed");
-  };
-  assert.deepEqual(await env.send({ type: "synthid:syncDropZone" }, { id: EXT_ID, url: POPUP_URL }), { ok: false });
+  const env = await loadBackground(); await tick(); env.registeredScripts.clear();
+  env.browser.scripting.registerContentScripts = async () => { throw new Error("registration failed"); };
+  assert.deepEqual(await fromPopup(env, { type: "synthid:syncDropZone" }), { ok: false });
 });
-
 test("an oversized data: URL is refused before it is decoded (B10)", async () => {
-  const env = await loadBackground();
-  inContext(env, "SynthIDMedia.MAX_BYTES = 16");
   let decoded = 0;
-  const decode = inContext(env, "SynthIDMedia.dataUrlToBlob");
-  env.context.SynthIDMedia.dataUrlToBlob = (u) => (decoded++, decode(u));
-  const tab = env.addTab(sourceTab());
-  const big = "data:image/png;base64," + Buffer.alloc(17).toString("base64");
-  env.click(imageClick(big), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "too large notice");
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /larger than/);
+  const env = await run({
+    setup: (e) => {
+      inContext(e, "SynthIDMedia.MAX_BYTES = 16");
+      const orig = e.context.SynthIDMedia.dataUrlToBlob;
+      e.context.SynthIDMedia.dataUrlToBlob = (u) => (decoded++, orig(u));
+    },
+    click: imageClick("data:image/png;base64," + Buffer.alloc(17).toString("base64")), wait: "notice",
+  });
+  await check(env, { notice: { message: /larger than/ }, tabsCreate: 0 });
   assert.equal(decoded, 0);
-  assert.equal(env.calls.tabsCreate.length, 0);
 });
-
 test("the in-page fetch stops reading past the size cap (B10)", async () => {
-  const env = await loadBackground({ allSites: false, requestResult: false });
-  // Bounded on purpose: a tiny cap and a short, finite body (64 bytes, no
-  // content-length), so a regression fails an assertion instead of buffering.
-  inContext(env, "SynthIDMedia.MAX_BYTES = 16");
-  let cancelled = false;
-  let pulls = 0;
-  let pageResult = null;
-  env.scriptHandler = (d) => {
+  let cancelled = false, pulls = 0, pageResult = null;
+  const script = (d) => {
     if (!d.func || d.args?.length !== 3) return [{}];
     const body = new ReadableStream({
       pull: (c) => (++pulls > 8 ? c.close() : c.enqueue(new Uint8Array(8))),
-      cancel: () => {
-        cancelled = true;
-      },
+      cancel: () => { cancelled = true; },
     });
-    const pageFetch = async () => new Response(body, { status: 200, headers: { "content-type": "image/png" } });
-    return runInjected(d, { fetch: pageFetch, Blob }).then((result) => {
-      pageResult = result;
-      return [{ result }];
-    });
+    const fetch = async () => new Response(body, { status: 200, headers: { "content-type": "image/png" } });
+    return runInjected(d, { fetch, Blob }).then((r) => ((pageResult = r), [{ result: r }]));
   };
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick("https://example.com/big.png"), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "too large notice");
+  const env = await run({ ...DECLINED, setup: (e) => inContext(e, "SynthIDMedia.MAX_BYTES = 16"), script, click: imageClick("https://example.com/big.png"), wait: "notice" });
   assert.deepEqual(pageResult, { ok: false, tooLarge: true });
-  assert.equal(cancelled, true);
-  assert.ok(pulls < 8, `stopped early, after ${pulls} reads`);
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /larger than/);
+  assert.ok(cancelled && pulls < 8);
+  await check(env, { notice: { message: /larger than/ } });
 });
-
-test("an HTTP error from the in-page fetch is reported, not hidden behind the site-access notice (B11a)", async () => {
-  const env = await loadBackground({ allSites: false, requestResult: false });
-  env.scriptHandler = (d) => (d.func && d.args?.length === 3 ? [{ result: { ok: false, status: 403 } }] : [{}]);
-  const tab = env.addTab(sourceTab());
-  env.click(imageClick("https://example.com/a.png"), tab);
-  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
-  assert.match(bannerCalls(env, 5)[0].args[0].message, /Couldn't download the file \(403\)/);
-});
-
+scenario("an HTTP error from the in-page fetch is reported, not hidden behind the site-access notice (B11a)",
+  { ...DECLINED, script: (d) => (d.func && d.args?.length === 3 ? [{ result: { ok: false, status: 403 } }] : [{}]), click: imageClick(SAME_ORIGIN_PNG), wait: "notice" },
+  { notice: { message: /Couldn't download the file \(403\)/ } });
 test("Firefox private windows: page fetch first, and background fetches carry no cookies or cache (B11b)", async () => {
-  // Same-origin media is fetched by the private page itself, never by the background.
-  {
-    const env = await loadBackground();
-    env.fetchHandler = async () => pngResponse();
-    env.scriptHandler = (d) =>
-      d.func && d.args?.length === 3
-        ? [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png", url: d.args[0] } }]
-        : [{}];
-    const tab = env.addTab(sourceTab({ incognito: true }));
-    env.click(imageClick("https://example.com/a.png"), tab);
-    await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-    assert.equal(env.calls.fetch.length, 0);
-    assert.deepEqual(await diskRecords(env), []);
-  }
-  // Cross-origin media: the background fetch is anonymous and uncached.
-  {
-    const env = await loadBackground();
-    env.fetchHandler = async () => pngResponse();
-    const tab = env.addTab(sourceTab({ incognito: true }));
-    env.click(imageClick(CDN_PNG), tab);
-    await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-    assert.equal(env.calls.fetch[0].init.credentials, "omit");
-    assert.equal(env.calls.fetch[0].init.cache, "no-store");
-  }
-  // Normal windows, and Chrome (whose incognito tabs get their own background), are unchanged.
+  const e1 = await run({ tab: { incognito: true }, fetch: servePng, script: (d) => d.func && d.args?.length === 3 ? [{ result: pageBlob({ url: d.args[0] }) }] : [{}], click: imageClick(SAME_ORIGIN_PNG), wait: "synthid" });
+  assert.deepEqual([e1.calls.fetch.length, await diskRecords(e1)], [0, []]);
+  const e2 = await run({ tab: { incognito: true }, fetch: servePng, click: cdnClick(), wait: "synthid" });
+  assert.deepEqual([e2.calls.fetch[0].init.credentials, e2.calls.fetch[0].init.cache], ["omit", "no-store"]);
   for (const [opts, incognito] of [[{}, false], [{ chrome: true }, true]]) {
-    const env = await loadBackground(opts);
-    env.fetchHandler = async () => pngResponse();
-    env.click(imageClick(CDN_PNG), env.addTab(sourceTab({ incognito })));
-    await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
-    assert.equal(env.calls.fetch[0].init.credentials, "include");
-    assert.equal(env.calls.fetch[0].init.cache, "force-cache");
+    const e = await run({ ...opts, tab: { incognito }, fetch: servePng, click: cdnClick(), wait: "synthid" });
+    assert.deepEqual([e.calls.fetch[0].init.credentials, e.calls.fetch[0].init.cache], ["include", "force-cache"]);
   }
 });
-
 test("a synthid.com tab closed before its record is written leaves no orphaned file (B16)", async () => {
-  // Closed while tabs.create was still resolving: the tab is gone by the time put() ends.
-  {
-    const env = await loadBackground();
-    env.fetchHandler = async () => pngResponse();
-    env.createDelay = async () => {
-      const tab = env.createdTabs[0];
-      env.tabs.delete(tab.id);
-      env.events.tabsOnRemoved.fire(tab.id, {});
-    };
-    env.click(imageClick(CDN_PNG), env.addTab(sourceTab()));
-    await waitFor(() => env.createdTabs.length === 1, "synthid tab");
-    await waitFor(async () => (await diskRecords(env)).length === 0 && env.calls.fetch.length === 1, "no record");
-    await new Promise((r) => setTimeout(r, 50));
-    assert.deepEqual(await diskRecords(env), []);
-  }
-  // Closed while put() was in flight.
-  {
-    const env = await loadBackground();
-    env.fetchHandler = async () => pngResponse();
-    const disk = env.context.SynthIDPending;
-    const put = disk.put;
-    let release;
-    const gate = new Promise((r) => (release = r));
-    let putStarted = false;
-    disk.put = async (rec) => {
-      putStarted = true;
-      await gate;
-      return put(rec);
-    };
-    env.click(imageClick(CDN_PNG), env.addTab(sourceTab()));
-    await waitFor(() => putStarted, "put started");
-    env.events.tabsOnRemoved.fire(env.createdTabs[0].id, {}); // tab stays in env.tabs: only the flag can tell
-    release();
-    await waitFor(async () => {
-      await tick();
-      return (await diskRecords(env)).length === 0;
-    }, "record removed");
-    await new Promise((r) => setTimeout(r, 50));
-    assert.deepEqual(await diskRecords(env), []);
-  }
+  const e1 = await run({
+    fetch: servePng,
+    setup: (e) => { e.createDelay = async () => { const t = e.createdTabs[0]; e.tabs.delete(t.id); e.events.tabsOnRemoved.fire(t.id, {}); }; },
+    click: cdnClick(), wait: "created",
+  });
+  await waitFor(async () => (await diskRecords(e1)).length === 0 && e1.calls.fetch.length === 1, "no record");
+  await sleep(50); assert.deepEqual(await diskRecords(e1), []);
+  let release, putStarted = false;
+  const gate = new Promise((r) => (release = r));
+  const e2 = await run({
+    fetch: servePng,
+    setup: (e) => { const d = e.context.SynthIDPending, orig = d.put; d.put = async (rec) => { putStarted = true; await gate; return orig(rec); }; },
+    click: cdnClick(),
+  });
+  await waitFor(() => putStarted, "put started");
+  e2.events.tabsOnRemoved.fire(e2.createdTabs[0].id, {}); release();
+  await waitFor(async () => (await tick(), (await diskRecords(e2)).length === 0), "record removed");
+  await sleep(50); assert.deepEqual(await diskRecords(e2), []);
 });
-
 test("synthid:attached updates atomically and never revives an expired record (B18/P2)", async () => {
-  const env = await loadBackground();
-  await seedDisk(env, { tabId: 77, createdAt: Date.now() - 60 * 60 * 1000, name: "x.png", signInSeen: false });
-  assert.deepEqual(
-    await env.send({ type: "synthid:attached", signInRequired: true }, env.synthidSender(77)),
-    { ok: true },
-  );
-  assert.deepEqual(await diskRecords(env), [], "expired record deleted, not updated");
-
-  const disk = env.context.SynthIDPending;
+  const env = await loadBackground(), disk = env.context.SynthIDPending;
+  await seedDisk(env, { tabId: 77, createdAt: Date.now() - 3600000, name: "x.png", signInSeen: false });
+  assert.deepEqual(await attach(env, true, env.synthidSender(77)), { ok: true });
+  assert.deepEqual(await diskRecords(env), []);
   await seedDisk(env, { tabId: 78, createdAt: Date.now(), name: "x.png", signInSeen: true, autoAttach: true });
-  const seen = [];
-  const updated = await disk.update(78, (rec) => (seen.push(rec.signInSeen), { autoAttach: false }));
-  assert.deepEqual(seen, [true]);
-  assert.equal(updated.autoAttach, false);
-  assert.equal(updated.signInSeen, true);
-  assert.equal(await disk.update(78, () => null).then((r) => r.autoAttach), false, "null patch leaves it unchanged");
-  await assert.rejects(disk.update(78, () => {
-    throw new Error("boom");
-  }), /boom/);
-  assert.equal((await disk.get(78)).autoAttach, false, "a throwing updater changes nothing");
-  assert.equal(await disk.update(4242, { autoAttach: false }), null);
+  const seen = [], updated = await disk.update(78, (r) => (seen.push(r.signInSeen), { autoAttach: false }));
+  assert.deepEqual([seen, updated.autoAttach, updated.signInSeen], [[true], false, true]);
+  assert.equal((await disk.update(78, () => null)).autoAttach, false);
+  await assert.rejects(disk.update(78, () => { throw new Error("boom"); }), /boom/);
+  assert.deepEqual([(await disk.get(78)).autoAttach, await disk.update(4242, { autoAttach: false })], [false, null]);
 });
-
 test("Pending.get's expiry delete can't remove a record written meanwhile (P3)", async () => {
-  const env = await loadBackground();
-  const disk = env.context.SynthIDPending;
-  await seedDisk(env, { tabId: 9, createdAt: Date.now() - 60 * 60 * 1000, name: "old.png" });
+  const env = await loadBackground(), disk = env.context.SynthIDPending;
+  await seedDisk(env, { tabId: 9, createdAt: Date.now() - 3600000, name: "old.png" });
   const [stale] = await Promise.all([disk.get(9), disk.put({ tabId: 9, name: "fresh.png" })]);
-  assert.equal(stale, null);
-  assert.equal((await disk.get(9)).name, "fresh.png");
+  assert.deepEqual([stale, (await disk.get(9)).name], [null, "fresh.png"]);
 });
-
 test("Pending's connection steps aside for a version change elsewhere (P4)", async () => {
   const env = await loadBackground();
-  const disk = env.context.SynthIDPending;
-  await disk.put({ tabId: 1, name: "a.png" });
+  await env.context.SynthIDPending.put({ tabId: 1, name: "a.png" });
   let blocked = false;
   const db = await new Promise((resolve, reject) => {
     const r = env.indexedDB.open("synthid-check", 2);
-    r.onblocked = () => {
-      blocked = true;
-    };
-    r.onsuccess = () => resolve(r.result);
-    r.onerror = () => reject(r.error);
+    r.onblocked = () => { blocked = true; }; r.onsuccess = () => resolve(r.result); r.onerror = () => reject(r.error);
   });
-  db.close();
-  assert.equal(blocked, false);
+  db.close(); assert.equal(blocked, false);
 });

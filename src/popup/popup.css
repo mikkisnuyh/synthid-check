@@ -1,80 +1,63 @@
-.page-popup {
-  width: 300px;
-  padding: 14px 16px 12px;
-  font-size: 14px;
+:root {
+  color-scheme: light dark; --bg: #ffffff; --fg: #1c1b22; --muted: #5b5b66; --border: #d7d7db; --card: #f9f9fb;
+  --accent: #0061e0; --accent-hover: #0250bb; --accent-fg: #ffffff;
+  --button: #f0f0f4; --button-hover: #e0e0e6; --warn: #a4000f;
 }
+@media (prefers-color-scheme: dark) { :root {
+  --bg: #1c1b22; --fg: #fbfbfe; --muted: #bfbfc9; --border: #3a3944; --card: #2b2a33;
+  --accent: #00ddff; --accent-hover: #80ebff; --accent-fg: #15141a;
+  --button: #3a3944; --button-hover: #52525e; --warn: #ff9aa2;
+} }
 
-.page-popup header { display: flex; align-items: center; gap: 0.5rem; margin-bottom: 0.9rem; }
-.page-popup h1 { font-size: 1rem; margin: 0; }
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { width: 300px; max-height: 600px; overflow-y: auto; margin: 0; padding: 14px 16px 12px;
+  background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+header, .secondary, .row, .shortcut-row { display: flex; align-items: center; }
+header { gap: 0.5rem; margin-bottom: 0.9rem; }
+h1 { font-size: 1rem; margin: 0; overflow-wrap: anywhere; }
+h2 { font-size: 0.85rem; font-weight: 600; margin: 0 0 0.25rem; }
+h2, .shortcut-row button.keys, .shortcut-row button.icon { color: var(--muted); }
+.status, #shortcut-status.error { color: var(--warn); }
+.status { margin: 0.6rem 0 0; }
+.small { font-size: 0.9em; }
 
-.page-popup button.wide { width: 100%; padding: 0.55rem 0.9rem; font-weight: 600; }
+button, select { font: inherit; border: 1px solid var(--border); border-radius: 6px; background: var(--button); color: var(--fg); }
+button { padding: 0.4rem 0.9rem; cursor: pointer; }
+select { padding: 0.2rem 0.4rem; }
+button:hover:not(:disabled), select:hover, .shortcut-row button:hover:not(:disabled) { background: var(--button-hover); }
+button:disabled { opacity: 0.5; cursor: default; }
+button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
+button.primary:hover:not(:disabled) { background: var(--accent-hover); }
+button.link, .shortcut-row button { background: none; border-color: transparent; }
+button.link { color: var(--accent); padding: 0.2rem 0.4rem; }
+button.link:hover:not(:disabled) { background: none; text-decoration: underline; }
+button.wide { width: 100%; padding: 0.55rem 0.9rem; font-weight: 600; }
+button.back { padding: 0.1rem 0.55rem; font-size: 1.1rem; line-height: 1.3; }
+kbd { font: 0.85em ui-monospace, SFMono-Regular, Menlo, monospace; padding: 0.05rem 0.3rem;
+  border: 1px solid var(--border); border-bottom-width: 2px; border-radius: 4px; background: var(--card); }
 
-.page-popup .status { margin: 0.6rem 0 0; }
-.page-popup .ways { margin: 0 0 0.75rem; padding-left: 1.1rem; }
-.page-popup .ways li + li { margin-top: 0.4rem; }
-.page-popup #note { margin-bottom: 0.6rem; }
-.page-popup #pick { margin-bottom: 0.9rem; }
-
-.page-popup .secondary {
-  display: flex;
-  justify-content: space-between;
-  padding-top: 0.5rem;
-  border-top: 1px solid var(--border);
-}
-.page-popup .secondary button.link { padding-left: 0; padding-right: 0; }
-
-/* Views */
-.page-popup { max-height: 600px; overflow-y: auto; }
-
-.page-popup .settings-header {
-  position: sticky;
-  top: 0;
-  z-index: 1;
-  margin: -14px -16px 0.75rem;
-  padding: 10px 16px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--border);
-}
-.page-popup button.back { padding: 0.1rem 0.55rem; font-size: 1.1rem; line-height: 1.3; }
-
-.page-popup #settings-view section + section {
-  margin-top: 0.75rem;
-  padding-top: 0.75rem;
-  border-top: 1px solid var(--border);
-}
-.page-popup #settings-view h2 { font-size: 0.85rem; font-weight: 600; color: var(--muted); margin: 0 0 0.25rem; }
-.page-popup #settings-view p { margin: 0.5rem 0 0; }
-
-.page-popup .row {
-  display: flex;
-  gap: 0.75rem;
-  align-items: center;
-  justify-content: space-between;
-  min-height: 2.1rem;
-  cursor: pointer;
-}
-.page-popup .row input[type="checkbox"] { margin: 0; width: 1rem; height: 1rem; flex: none; }
-
-.page-popup select {
-  font: inherit;
-  padding: 0.2rem 0.4rem;
-  border: 1px solid var(--border);
-  border-radius: 6px;
-  background: var(--button);
-  color: var(--fg);
-}
-.page-popup select:hover { background: var(--button-hover); }
-.page-popup select:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
-.page-popup .shortcuts { list-style: none; margin: 0; padding: 0; }
-.page-popup .shortcut-row { display: flex; gap: 0.25rem; align-items: center; min-height: 2.1rem; }
-.page-popup .shortcut-name { flex: 1; min-width: 0; }
-.page-popup .shortcut-row button { padding: 0.15rem 0.4rem; border-color: transparent; background: none; }
-.page-popup .shortcut-row button:hover:not(:disabled) { background: var(--button-hover); }
-.page-popup .shortcut-row button.keys { font-size: 0.9em; color: var(--muted); }
-.page-popup .shortcut-row button.keys kbd { color: var(--fg); }
-.page-popup .shortcut-row button.keys kbd + kbd { margin-left: 0.15rem; }
-.page-popup .shortcut-row.recording button.keys { outline: 1px solid var(--accent); color: var(--accent); }
-.page-popup .shortcut-row button.icon { width: 1.7rem; color: var(--muted); }
-.page-popup #shortcut-status.error { color: var(--warn); }
-.page-popup #restore { margin-top: 0.5rem; }
+.ways { margin: 0 0 0.75rem; padding-left: 1.1rem; }
+.ways li + li { margin-top: 0.4rem; }
+#note { margin-bottom: 0.6rem; }
+#pick { margin-bottom: 0.9rem; }
+.secondary { justify-content: space-between; padding-top: 0.5rem; border-top: 1px solid var(--border); }
+.secondary button.link { padding-left: 0; padding-right: 0; }
+.settings-header { position: sticky; top: 0; z-index: 1; margin: -14px -16px 0.75rem; padding: 10px 16px;
+  background: var(--bg); border-bottom: 1px solid var(--border); }
+#settings-view section + section { margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--border); }
+#settings-view p { margin: 0.5rem 0 0; }
+.row, .shortcut-row { min-height: 2.1rem; }
+.row { gap: 0.75rem; justify-content: space-between; cursor: pointer; }
+.row input[type="checkbox"] { margin: 0; width: 1rem; height: 1rem; flex: none; }
+.shortcuts { list-style: none; margin: 0; padding: 0; }
+.shortcut-row { gap: 0.25rem; }
+.shortcut-name { flex: 1; min-width: 0; }
+.shortcut-row button { padding: 0.15rem 0.4rem; }
+.shortcut-row button.keys { font-size: 0.9em; }
+.shortcut-row button.keys kbd { color: var(--fg); }
+.shortcut-row button.keys kbd + kbd { margin-left: 0.15rem; }
+.shortcut-row.recording button.keys { outline: 1px solid var(--accent); color: var(--accent); }
+.shortcut-row button.icon { width: 1.7rem; }
+#restore { margin-top: 0.5rem; }
