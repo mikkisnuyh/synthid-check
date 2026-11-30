@@ -7,19 +7,41 @@ const DiskPending = SynthIDPending;
 
 // Pending records. Media from private windows must never reach on-disk
 // IndexedDB, so those live in memory (lost if the event page unloads).
+// Normal records use a brief in-flight handoff map while the disk write runs
+// so fast-loading synthid.com tabs don't stall on IndexedDB.
 const memoryPending = new Map();
+const hotHandoff = new Map();
+const tabDiskOps = new Map();
+
+function queueDiskOp(tabId, task) {
+  const prev = tabDiskOps.get(tabId) || Promise.resolve();
+  const next = prev.then(task);
+  const tail = next.catch(() => {});
+  tabDiskOps.set(tabId, tail);
+  tail.then(() => {
+    if (tabDiskOps.get(tabId) === tail) {
+      tabDiskOps.delete(tabId);
+      hotHandoff.delete(tabId);
+    }
+  });
+  return next;
+}
 
 const Pending = {
   put(record, incognito) {
-    if (!incognito) return DiskPending.put(record);
-    memoryPending.set(record.tabId, {
+    const full = {
       createdAt: Date.now(),
       autoAttach: true,
       attachedAt: null,
       signInSeen: false,
       ...record,
-    });
-    return Promise.resolve();
+    };
+    if (incognito) {
+      memoryPending.set(full.tabId, full);
+      return Promise.resolve();
+    }
+    hotHandoff.set(full.tabId, full);
+    return queueDiskOp(full.tabId, () => DiskPending.put(full));
   },
   async get(tabId) {
     const rec = memoryPending.get(tabId);
@@ -28,39 +50,66 @@ const Pending = {
       memoryPending.delete(tabId);
       return null;
     }
-    return DiskPending.get(tabId);
+    const hot = hotHandoff.get(tabId);
+    if (hot) {
+      if (Date.now() - hot.createdAt <= DiskPending.TTL_MS) return hot;
+      hotHandoff.delete(tabId);
+    }
+    return tabDiskOps.has(tabId) ? queueDiskOp(tabId, () => DiskPending.get(tabId)) : DiskPending.get(tabId);
   },
   // Same contract as DiskPending.update: `patch` may be a function (record) => patch,
   // applied atomically; expired records are dropped, not revived.
   async update(tabId, patch) {
     const rec = memoryPending.get(tabId);
-    if (!rec) return DiskPending.update(tabId, patch);
-    if (Date.now() - rec.createdAt > DiskPending.TTL_MS) {
-      memoryPending.delete(tabId);
-      return null;
+    if (rec) {
+      if (Date.now() - rec.createdAt > DiskPending.TTL_MS) {
+        memoryPending.delete(tabId);
+        return null;
+      }
+      const p = typeof patch === "function" ? patch(rec) : patch;
+      if (p == null) return rec;
+      const updated = { ...rec, ...p, tabId };
+      memoryPending.set(tabId, updated);
+      return updated;
     }
-    const p = typeof patch === "function" ? patch(rec) : patch;
-    if (p == null) return rec;
-    const updated = { ...rec, ...p, tabId };
-    memoryPending.set(tabId, updated);
-    return updated;
+    // The disk write is still running: patch the in-flight copy too, so get() keeps
+    // answering from it with the update applied.
+    const hot = hotHandoff.get(tabId);
+    if (hot) {
+      if (Date.now() - hot.createdAt > DiskPending.TTL_MS) {
+        hotHandoff.delete(tabId);
+      } else {
+        const p = typeof patch === "function" ? patch(hot) : patch;
+        if (p != null) hotHandoff.set(tabId, { ...hot, ...p, tabId });
+      }
+    }
+    return queueDiskOp(tabId, () => DiskPending.update(tabId, patch));
   },
-  async remove(tabId) {
-    if (memoryPending.delete(tabId)) return undefined;
-    return DiskPending.remove(tabId);
+  remove(tabId) {
+    if (memoryPending.delete(tabId)) return Promise.resolve();
+    hotHandoff.delete(tabId);
+    return tabDiskOps.has(tabId) ? queueDiskOp(tabId, () => DiskPending.remove(tabId)) : DiskPending.remove(tabId);
   },
   clear() {
     memoryPending.clear();
-    return DiskPending.clear();
+    hotHandoff.clear();
+    return Promise.all([...tabDiskOps.values()]).then(() => DiskPending.clear());
   },
   purgeExpired() {
     const now = Date.now();
     for (const [id, rec] of memoryPending) {
       if (now - rec.createdAt > DiskPending.TTL_MS) memoryPending.delete(id);
     }
+    for (const [id, rec] of hotHandoff) {
+      if (now - rec.createdAt > DiskPending.TTL_MS) hotHandoff.delete(id);
+    }
     return DiskPending.purgeExpired();
   },
 };
+
+const HTTP_RE = /^https?:/i;
+const BLOB_RE = /^blob:/i;
+const DATA_RE = /^data:/i;
 
 const SYNTHID_URL = "https://synthid.com/";
 // Chrome's executeScript can't return a Blob (it arrives as {}), but an ArrayBuffer survives.
@@ -173,7 +222,7 @@ function requestSiteAccess() {
 // Helpers
 
 function isHttp(url) {
-  return typeof url === "string" && /^https?:/i.test(url);
+  return typeof url === "string" && HTTP_RE.test(url);
 }
 
 function sameOrigin(a, b) {
@@ -281,6 +330,7 @@ const menus = browser.menus || browser.contextMenus;
 let menusBuild = Promise.resolve();
 
 const MEDIA_CONTEXTS = ["image", "video", "audio"];
+const MEDIA_CONTEXT_SET = new Set(MEDIA_CONTEXTS);
 
 function createMenus() {
   menusBuild = menusBuild
@@ -310,7 +360,7 @@ function createMenus() {
 if (menus.onShown) {
   menus.onShown.addListener((info) => {
     // Not info.menuIds: a hidden item is missing from it, so it would never come back.
-    const hasMedia = (info.contexts || []).some((c) => MEDIA_CONTEXTS.includes(c));
+    const hasMedia = (info.contexts || []).some((c) => MEDIA_CONTEXT_SET.has(c));
     menus
       .update("find-media", { visible: !hasMedia })
       .then(() => menus.refresh())
@@ -372,7 +422,7 @@ function onCheckMedia(info, tab, access) {
   const ctx = { tab, frameId, frameUrl: info.frameUrl || pageUrl, pageUrl };
 
   // No usable URL (or a blob: URL): let resolve.js inspect the element instead.
-  if (!url || /^blob:/i.test(url)) {
+  if (!url || BLOB_RE.test(url)) {
     onFindMedia(info, tab, access);
     return;
   }
@@ -412,7 +462,7 @@ async function onFindMedia(info, tab, access = Promise.resolve(true)) {
   if (noTarget) media = null;
   // "Check with SynthID" on a blob: URL: the URL alone is enough to read it.
   if (!media && info.srcUrl) {
-    media = { kind: info.mediaType || "image", url: info.srcUrl, isBlob: /^blob:/i.test(info.srcUrl), isMediaSource: false };
+    media = { kind: info.mediaType || "image", url: info.srcUrl, isBlob: BLOB_RE.test(info.srcUrl), isMediaSource: false };
   }
   if (!media || !media.url) {
     // Nothing tells us what was right-clicked; let the user click it instead.
@@ -518,6 +568,14 @@ browser.storage.onChanged.addListener((changes, area) => {
 const acquireGens = new Map();
 let acquireSeq = 0;
 
+async function hasSynthIdAccess() {
+  try {
+    return await browser.permissions.contains({ origins: [SYNTHID_ORIGIN_PATTERN] });
+  } catch {
+    return false;
+  }
+}
+
 async function acquire(media, ctx) {
   const tabId = ctx.tab.id;
   const gen = ++acquireSeq;
@@ -530,11 +588,13 @@ async function acquire(media, ctx) {
     workingShown = true;
     notify(tabId, { state: "working", message: TEXT.working });
   }, WORKING_NOTICE_DELAY_MS);
+  // Overlap synthid.com permission check and settings read with media download/decoding.
+  const preflight = Promise.all([hasSynthIdAccess(), getSettings()]);
 
   try {
     const file = await getFile(media, ctx);
     const checked = validate(file, media.url);
-    await openSynthId(checked, sourceUrlFor(media, ctx), ctx.tab);
+    await openSynthId(checked, sourceUrlFor(media, ctx), ctx.tab, preflight);
     finished = true;
     if (workingShown && current()) hideNotice(tabId);
   } catch (e) {
@@ -561,7 +621,7 @@ async function getFile(media, ctx) {
   const url = media.url;
   if (media.isMediaSource) throw new Notice(TEXT.streaming, "warn");
 
-  if (/^data:/i.test(url)) {
+  if (DATA_RE.test(url)) {
     // Count before decoding, so an oversized URL never gets a second, decoded copy.
     let size = 0;
     try {
@@ -578,7 +638,7 @@ async function getFile(media, ctx) {
     }
   }
 
-  if (/^blob:/i.test(url)) return readBlobInFrame(media, ctx);
+  if (BLOB_RE.test(url)) return readBlobInFrame(media, ctx);
 
   if (!isHttp(url)) throw new Notice(TEXT.unsupportedUrl);
 
@@ -764,7 +824,8 @@ function validate(file, mediaUrl) {
 
   // Servers sometimes send application/octet-stream; give the upload a real type.
   if (!Media.extensionForMime(type)) {
-    type = Media.mimeForExtension(name.split(".").pop()) || type;
+    const dot = name.lastIndexOf(".");
+    type = Media.mimeForExtension(dot > 0 ? name.slice(dot + 1) : "") || type;
     name = Media.fileNameFor(nameUrl, type);
   }
   const blob = file.blob.type === type ? file.blob : new Blob([file.blob], { type });
@@ -799,25 +860,25 @@ async function createTabNear(sourceTab, props) {
   }
 }
 
-function openSynthId(file, sourceUrl, sourceTab) {
+function openSynthId(file, sourceUrl, sourceTab, preflight) {
+  let markTabReady;
+  const tabReady = new Promise((r) => { markTabReady = r; });
   const run = (async () => {
     // The content script's host permission can be revoked in Firefox's add-ons manager.
-    let hasAccess = false;
-    try {
-      hasAccess = await browser.permissions.contains({ origins: [SYNTHID_ORIGIN_PATTERN] });
-    } catch {
-      hasAccess = false;
-    }
+    const [hasAccess, settings] = await (preflight || Promise.all([hasSynthIdAccess(), getSettings()]));
     if (!hasAccess) throw new Notice(TEXT.synthidAccess, "warn");
 
-    const settings = await getSettings();
     const newTab = await createTabNear(sourceTab, {
       url: SYNTHID_URL,
       active: settings.openInForeground !== false,
     });
     openingTabs.add(newTab.id);
     try {
-      await putPending(newTab, file, sourceUrl, sourceTab);
+      const putOp = putPending(newTab, file, sourceUrl, sourceTab);
+      // put() makes the record readable right away (in memory, or the in-flight
+      // disk handoff), so the tab's getPending needn't wait for the disk write.
+      markTabReady();
+      await putOp;
     } finally {
       openingTabs.delete(newTab.id);
     }
@@ -826,9 +887,9 @@ function openSynthId(file, sourceUrl, sourceTab) {
     }
   })();
   // Chain rather than replace: with overlapping checks, a tab must wait for its
-  // own put() too, not just the most recent one.
+  // own tab/handoff setup too, not just the most recent one.
   const settled = run.catch(() => {});
-  openInFlight = Promise.all([openInFlight, settled]).then(() => {});
+  openInFlight = Promise.all([openInFlight, Promise.race([tabReady, settled])]).then(() => {});
   return run;
 }
 

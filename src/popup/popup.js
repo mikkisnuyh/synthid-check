@@ -5,19 +5,56 @@ const pickButton = document.getElementById("pick");
 // Describe drag and drop as currently set up. Runs on load and whenever the
 // main view is shown again, so changes made in Settings show up.
 const CORNERS = ["top-right", "bottom-right", "top-left", "bottom-left"];
+const DEFAULTS = { dropZone: true, dropZoneCorner: "top-right" };
+const wayDrag = document.getElementById("way-drag");
+const wayDragOff = document.getElementById("way-drag-off");
+const cornerEl = document.getElementById("corner");
+let settingsCache = null;
+let dragReadToken = 0;
+
+function applyDragText(s) {
+  const on = s.dropZone !== false;
+  wayDrag.hidden = !on;
+  wayDragOff.hidden = on;
+  cornerEl.textContent = CORNERS.includes(s.dropZoneCorner) ? s.dropZoneCorner : "top-right";
+}
+
 function refreshDragText() {
-  return browser.storage.sync.get({ dropZone: true, dropZoneCorner: "top-right" }).then(
+  if (settingsCache) {
+    applyDragText(settingsCache);
+    return Promise.resolve();
+  }
+  const token = ++dragReadToken;
+  return browser.storage.sync.get(DEFAULTS).then(
     (s) => {
-      const on = s.dropZone !== false;
-      document.getElementById("way-drag").hidden = !on;
-      document.getElementById("way-drag-off").hidden = on;
-      document.getElementById("corner").textContent = CORNERS.includes(s.dropZoneCorner)
-        ? s.dropZoneCorner
-        : "top-right";
+      if (token !== dragReadToken) return;
+      settingsCache = { dropZone: s.dropZone !== false, dropZoneCorner: s.dropZoneCorner };
+      applyDragText(settingsCache);
     },
     (e) => console.warn("SynthID Check: couldn't read the settings", e),
   );
 }
+
+browser.storage.onChanged.addListener((changes, area) => {
+  if (area !== "sync") return;
+  if (!settingsCache) {
+    // The first read may predate this change; read again (its token drops the older answer).
+    if (dragReadToken > 0 && ("dropZone" in changes || "dropZoneCorner" in changes)) refreshDragText();
+    return;
+  }
+  let changed = false;
+  if ("dropZone" in changes) {
+    const v = changes.dropZone.newValue;
+    settingsCache.dropZone = v === undefined ? DEFAULTS.dropZone : v !== false;
+    changed = true;
+  }
+  if ("dropZoneCorner" in changes) {
+    const v = changes.dropZoneCorner.newValue;
+    settingsCache.dropZoneCorner = v === undefined ? DEFAULTS.dropZoneCorner : v;
+    changed = true;
+  }
+  if (changed) applyDragText(settingsCache);
+});
 refreshDragText();
 const note = document.getElementById("note");
 

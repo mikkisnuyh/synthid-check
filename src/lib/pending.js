@@ -7,6 +7,24 @@
 
   let dbPromise = null;
   let currentDb = null;
+  // Keys that may be stored, so a lookup for any other key needs no
+  // transaction. Relies on this module being the store's only writer (only the
+  // background loads it). null (unknown) until purgeExpired() or clear() has seen the
+  // whole store, and again after the connection is lost.
+  let knownKeys = null;
+  // tabId -> number of put() calls not yet committed. A key being written
+  // always counts as known, so a get() during a put() still reaches the store
+  // (and waits for the write) instead of answering from a stale set.
+  const writing = new Map();
+
+  function mayExist(tabId) {
+    return knownKeys === null || knownKeys.has(tabId) || writing.has(tabId);
+  }
+
+  // Called after a committed transaction found no record (or deleted it).
+  function dropKey(tabId) {
+    if (knownKeys !== null && !writing.has(tabId)) knownKeys.delete(tabId);
+  }
 
   function req(request) {
     return new Promise((resolve, reject) => {
@@ -30,6 +48,7 @@
     if (currentDb !== db) return;
     currentDb = null;
     dbPromise = null;
+    knownKeys = null;
   }
 
   function open() {
@@ -93,7 +112,7 @@
     return !record || typeof record.createdAt !== "number" || now - record.createdAt > TTL_MS;
   }
 
-  function put(record) {
+  async function put(record) {
     const full = {
       createdAt: Date.now(),
       autoAttach: true,
@@ -101,25 +120,49 @@
       signInSeen: false,
       ...record,
     };
-    return withStore("readwrite", (store) => {
-      store.put(full);
-    });
+    const key = full.tabId;
+    writing.set(key, (writing.get(key) || 0) + 1);
+    try {
+      await withStore("readwrite", (store) => {
+        store.put(full);
+      });
+      if (knownKeys !== null) knownKeys.add(key);
+    } finally {
+      const n = writing.get(key) - 1;
+      if (n > 0) writing.set(key, n);
+      else writing.delete(key);
+    }
   }
 
-  // The expiry check and the delete share one transaction, so a fresh record
-  // put() between them can't be deleted as if it were the expired one.
   async function get(tabId) {
+    if (!mayExist(tabId)) return null;
+    // Usually the record is live or missing: a readonly transaction answers
+    // without queueing behind other writes.
     const out = { value: null };
-    await withStore("readwrite", (store) => {
+    await withStore("readonly", (store) => {
       const getReq = store.get(tabId);
       getReq.onsuccess = () => {
-        const rec = getReq.result;
-        if (!rec) return;
-        if (isExpired(rec)) store.delete(tabId);
-        else out.value = rec;
+        out.value = getReq.result || null;
       };
     });
-    return out.value;
+    if (out.value && !isExpired(out.value)) return out.value;
+    let gone = !out.value;
+    if (out.value) {
+      // Expired: the expiry check and the delete share one transaction, so a
+      // fresh record put() since the read can't be deleted as if it were the
+      // expired one. This call still answers as of its read: null.
+      await withStore("readwrite", (store) => {
+        const getReq = store.get(tabId);
+        getReq.onsuccess = () => {
+          const rec = getReq.result;
+          if (rec && !isExpired(rec)) return;
+          if (rec) store.delete(tabId);
+          gone = true;
+        };
+      });
+    }
+    if (gone) dropKey(tabId);
+    return null;
   }
 
   // `patch` is an object, or a function (record) => patch that runs inside the
@@ -127,6 +170,7 @@
   // the record unchanged. Expired records are deleted, never revived.
   // Resolves with the stored record, or null if there is none.
   async function update(tabId, patch) {
+    if (!mayExist(tabId)) return null;
     const out = { value: null, error: null };
     try {
       await withStore("readwrite", (store) => {
@@ -157,32 +201,39 @@
     } catch (e) {
       throw out.error || e;
     }
+    if (!out.value) dropKey(tabId);
     return out.value;
   }
 
-  function remove(tabId) {
-    return withStore("readwrite", (store) => {
+  async function remove(tabId) {
+    if (!mayExist(tabId)) return;
+    await withStore("readwrite", (store) => {
       store.delete(tabId);
     });
+    dropKey(tabId);
   }
 
-  function clear() {
-    return withStore("readwrite", (store) => {
+  async function clear() {
+    await withStore("readwrite", (store) => {
       store.clear();
     });
+    knownKeys = new Set();
   }
 
-  function purgeExpired() {
+  async function purgeExpired() {
     const now = Date.now();
-    return withStore("readwrite", (store) => {
+    const keys = new Set();
+    await withStore("readwrite", (store) => {
       const cursorReq = store.openCursor();
       cursorReq.onsuccess = () => {
         const cursor = cursorReq.result;
         if (!cursor) return;
         if (isExpired(cursor.value, now)) cursor.delete();
+        else keys.add(cursor.key);
         cursor.continue();
       };
     });
+    knownKeys = keys;
   }
 
   globalThis.SynthIDPending = { TTL_MS, put, get, update, remove, clear, purgeExpired };

@@ -1841,22 +1841,10 @@ function inContext(env, expr) {
   return vm.runInContext(expr, env.context);
 }
 
-// Seeds a disk record directly, bypassing the background's put().
+// Seeds a disk record, bypassing the background's Pending (memory and in-flight copies).
+// Goes through SynthIDPending, the store's only writer: it keeps the set of known keys.
 function seedDisk(env, record) {
-  return new Promise((resolve, reject) => {
-    const r = env.indexedDB.open("synthid-check", 1);
-    r.onupgradeneeded = () => r.result.createObjectStore("pending", { keyPath: "tabId" });
-    r.onsuccess = () => {
-      const db = r.result;
-      const tx = db.transaction("pending", "readwrite");
-      tx.objectStore("pending").put(record);
-      tx.oncomplete = () => {
-        db.close();
-        resolve();
-      };
-      tx.onerror = () => reject(tx.error);
-    };
-  });
+  return env.context.SynthIDPending.put(record);
 }
 
 test("notices are shown and hidden as the banner's \"notice\" owner (X6)", async () => {

@@ -6,6 +6,7 @@
   const DEFAULTS = { openInForeground: true, dropZone: true, dropZoneCorner: "top-right" };
   const CORNERS = ["top-right", "bottom-right", "top-left", "bottom-left"];
   const COMMAND_ORDER = ["start-picker", "_execute_action"];
+  const COMMAND_RANK = new Map(COMMAND_ORDER.map((n, i) => [n, i]));
   const COMMAND_LABELS = {
     "start-picker": "Pick media",
     _execute_action: "Open menu",
@@ -20,6 +21,7 @@
     ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right",
   };
 
+  const settingsView = document.getElementById("settings-view");
   const foreground = document.getElementById("openInForeground");
   const dropZone = document.getElementById("dropZone");
   const corner = document.getElementById("dropZoneCorner");
@@ -32,13 +34,29 @@
   const error = document.getElementById("error");
 
   let isMac = false;
+  let platformPromise = null;
+  let settingsCache = null;
   let commands = [];
+  const shortcutRows = new Map();
+  let cmdsLoaded = false;
+  let accessLoaded = false;
   let recording = null; // name of the command being recorded
   let saving = false; // a recorded shortcut is being saved
   let recordGen = 0; // bumped on every start/stop, so a late save can't act on a newer recording
   let renderToken = 0;
   let settingsToken = 0;
   let accessToken = 0;
+  let clearDeferredPatch = null;
+
+  function ensurePlatform() {
+    if (!platformPromise) {
+      platformPromise = browser.runtime.getPlatformInfo().then(
+        (info) => { isMac = info.os === "mac"; },
+        () => {},
+      );
+    }
+    return platformPromise;
+  }
 
   function showError(e) {
     error.textContent = e ? String(e && e.message ? e.message : e) : "";
@@ -64,9 +82,19 @@
   }
 
   async function loadSettings() {
+    if (settingsCache) {
+      applySettings(settingsCache);
+      return;
+    }
     const token = ++settingsToken;
     const s = await browser.storage.sync.get(DEFAULTS);
-    if (token === settingsToken) applySettings(s);
+    if (token !== settingsToken) return;
+    settingsCache = {
+      openInForeground: s.openInForeground !== false,
+      dropZone: s.dropZone !== false,
+      dropZoneCorner: normalizeCorner(s.dropZoneCorner),
+    };
+    applySettings(settingsCache);
   }
 
   foreground.addEventListener("change", () => {
@@ -85,15 +113,36 @@
   });
 
   corner.addEventListener("change", () => {
-    browser.storage.sync.set({ dropZoneCorner: normalizeCorner(corner.value) }).catch(showError);
+    const val = normalizeCorner(corner.value);
+    browser.storage.sync.set({ dropZoneCorner: val }).catch(showError);
   });
 
+  // The cache changes only here, once a write has landed, so a failed write
+  // never leaves it claiming a value that isn't stored.
   browser.storage.onChanged.addListener((changes, area) => {
     if (area !== "sync") return;
-    if (!("openInForeground" in changes || "dropZone" in changes || "dropZoneCorner" in changes)) {
+    if (!settingsCache) {
+      // The first read may predate this change; read again (its token drops the older answer).
+      if (settingsToken > 0) loadSettings().catch(showError);
       return;
     }
-    loadSettings().catch(showError);
+    let changed = false;
+    if ("openInForeground" in changes) {
+      const v = changes.openInForeground.newValue;
+      settingsCache.openInForeground = v === undefined ? DEFAULTS.openInForeground : v !== false;
+      changed = true;
+    }
+    if ("dropZone" in changes) {
+      const v = changes.dropZone.newValue;
+      settingsCache.dropZone = v === undefined ? DEFAULTS.dropZone : v !== false;
+      changed = true;
+    }
+    if ("dropZoneCorner" in changes) {
+      const v = changes.dropZoneCorner.newValue;
+      settingsCache.dropZoneCorner = normalizeCorner(v);
+      changed = true;
+    }
+    if (changed) applySettings(settingsCache);
   });
 
   // Keyboard shortcuts
@@ -126,14 +175,67 @@
     return b;
   }
 
+  function patchShortcutRow(name) {
+    const entry = shortcutRows.get(name);
+    if (!entry) return;
+    const { row, keys, cmd } = entry;
+    const isRecording = recording === cmd.name;
+    row.classList.toggle("recording", isRecording);
+    if (!CAN_EDIT_SHORTCUTS) return;
+    const title = isRecording ? "Cancel" : "Change " + commandLabel(cmd);
+    keys.title = title;
+    keys.setAttribute("aria-label", title);
+    if (isRecording) keys.textContent = "Press keys…";
+    else appendShortcut(keys, cmd.shortcut);
+  }
+
+  function scheduleDeferredPatch(name) {
+    if (clearDeferredPatch) clearDeferredPatch();
+    let fallbackTimer = null;
+    let zeroTimer = null;
+    const cleanup = () => {
+      if (clearDeferredPatch === cleanup) clearDeferredPatch = null;
+      window.removeEventListener("pointerup", onPointerEnd, true);
+      window.removeEventListener("pointercancel", onPointerEnd, true);
+      window.removeEventListener("blur", onPointerEnd);
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (zeroTimer !== null) {
+        clearTimeout(zeroTimer);
+        zeroTimer = null;
+      }
+    };
+    const finish = () => {
+      cleanup();
+      patchShortcutRow(name);
+    };
+    // A press can end without pointerup (pointercancel, or focus leaving the popup).
+    // Only the window's own blur counts: a button's blur also fires mid-press.
+    const onPointerEnd = (e) => {
+      if (e.type === "blur" && e.target !== window) return;
+      window.removeEventListener("pointerup", onPointerEnd, true);
+      window.removeEventListener("pointercancel", onPointerEnd, true);
+      window.removeEventListener("blur", onPointerEnd);
+      if (fallbackTimer !== null) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
+      if (zeroTimer === null) zeroTimer = setTimeout(finish, 0);
+    };
+    clearDeferredPatch = cleanup;
+    window.addEventListener("pointerup", onPointerEnd, true);
+    window.addEventListener("pointercancel", onPointerEnd, true);
+    window.addEventListener("blur", onPointerEnd);
+    fallbackTimer = setTimeout(finish, 300);
+  }
+
   function renderShortcuts() {
+    if (clearDeferredPatch) clearDeferredPatch();
     shortcutList.textContent = "";
-    const sorted = commands.slice().sort((a, b) => {
-      const ia = COMMAND_ORDER.indexOf(a.name);
-      const ib = COMMAND_ORDER.indexOf(b.name);
-      return (ia < 0 ? 99 : ia) - (ib < 0 ? 99 : ib);
-    });
-    for (const cmd of sorted) {
+    shortcutRows.clear();
+    for (const cmd of commands) {
       const row = document.createElement("li");
       row.className = "shortcut-row";
       const isRecording = recording === cmd.name;
@@ -148,13 +250,14 @@
         keys.classList.add("keys");
         appendShortcut(keys, cmd.shortcut);
         row.append(name, keys);
+        shortcutRows.set(cmd.name, { row, keys, cmd });
         shortcutList.appendChild(row);
         continue;
       }
 
       // Clicking the keys changes the shortcut; clicking again while recording cancels.
       const keys = makeButton("", isRecording ? "Cancel" : "Change " + commandLabel(cmd), () => {
-        if (isRecording) stopRecording();
+        if (recording === cmd.name) stopRecording();
         else startRecording(cmd.name);
       });
       keys.classList.add("keys");
@@ -174,6 +277,7 @@
       remove.classList.add("icon");
 
       row.append(name, keys, reset, remove);
+      shortcutRows.set(cmd.name, { row, keys, cmd });
       shortcutList.appendChild(row);
     }
   }
@@ -186,7 +290,10 @@
     const token = ++renderToken;
     const list = await browser.commands.getAll();
     if (token !== renderToken) return;
-    commands = list;
+    cmdsLoaded = true;
+    commands = list
+      .slice()
+      .sort((a, b) => (COMMAND_RANK.get(a.name) ?? 99) - (COMMAND_RANK.get(b.name) ?? 99));
     renderShortcuts();
   }
 
@@ -203,16 +310,21 @@
 
   function startRecording(name) {
     recordGen++;
+    if (clearDeferredPatch) clearDeferredPatch();
+    const prev = recording;
     recording = name;
     setShortcutStatus("");
     document.addEventListener("keydown", onRecordKey, true);
     document.addEventListener("pointerdown", onRecordPointer, true);
-    renderShortcuts();
+    if (prev && prev !== name) patchShortcutRow(prev);
+    patchShortcutRow(name);
   }
 
   function stopRecording(keepStatus, deferRender) {
     if (recording === null) return;
     recordGen++;
+    if (clearDeferredPatch) clearDeferredPatch();
+    const prev = recording;
     recording = null;
     saving = false;
     document.removeEventListener("keydown", onRecordKey, true);
@@ -220,21 +332,9 @@
     if (!keepStatus) setShortcutStatus("");
     if (deferRender) {
       // Re-rendering now would remove the button being pressed before its click fires.
-      // A press can also end without pointerup (pointercancel, or focus leaving the
-      // popup), so whichever comes first re-renders; the row must not stay "recording".
-      // (Only the window's own blur: a button's blur also fires mid-press.)
-      const done = (e) => {
-        if (e.type === "blur" && e.target !== window) return;
-        window.removeEventListener("pointerup", done, true);
-        window.removeEventListener("pointercancel", done, true);
-        window.removeEventListener("blur", done);
-        setTimeout(renderShortcuts, 0);
-      };
-      window.addEventListener("pointerup", done, true);
-      window.addEventListener("pointercancel", done, true);
-      window.addEventListener("blur", done);
+      scheduleDeferredPatch(prev);
     } else {
-      renderShortcuts();
+      patchShortcutRow(prev);
     }
   }
 
@@ -317,12 +417,14 @@
   }
 
   if (browser.commands.onChanged) {
-    browser.commands.onChanged.addListener(() => refreshCommands().catch(showError));
+    browser.commands.onChanged.addListener(() => {
+      if (cmdsLoaded) refreshCommands().catch(showError);
+    });
   }
   // Shortcuts may also be edited in Firefox's add-ons manager (or Chrome's shortcuts page)
   // while the popup is open.
   window.addEventListener("focus", () => {
-    if (recording === null) refreshCommands().catch(showError);
+    if (recording === null && !settingsView.hidden) refreshCommands().catch(showError);
   });
 
   // Website access. Granted at install; Firefox lets users revoke it, so offer a way back.
@@ -334,6 +436,7 @@
       browser.permissions.contains(SYNTHID),
     ]);
     if (token !== accessToken) return;
+    accessLoaded = true;
     // Shown only when something is missing.
     accessBlock.hidden = hasAll && hasSynthid;
     accessStatus.textContent = !hasAll
@@ -347,16 +450,12 @@
     browser.permissions.request(ALL).then(() => renderAccess(), showError).catch(showError);
   });
 
-  browser.permissions.onAdded.addListener(() => renderAccess().catch(showError));
-  browser.permissions.onRemoved.addListener(() => renderAccess().catch(showError));
-
-  browser.runtime
-    .getPlatformInfo()
-    .then((info) => { isMac = info.os === "mac"; }, () => {})
-    .then(() => refreshCommands())
-    .catch(showError);
-  loadSettings().catch(showError);
-  renderAccess().catch(showError);
+  browser.permissions.onAdded.addListener(() => {
+    if (accessLoaded) renderAccess().catch(showError);
+  });
+  browser.permissions.onRemoved.addListener(() => {
+    if (accessLoaded) renderAccess().catch(showError);
+  });
 
   // Used by popup.js, which switches between the main and the settings view.
   window.SettingsView = {
@@ -364,9 +463,10 @@
     // Called whenever the view is shown or left.
     cancelRecording: () => stopRecording(),
     refresh() {
+      ensurePlatform();
       loadSettings().catch(showError);
-      refreshCommands().catch(showError);
-      renderAccess().catch(showError);
+      if (!cmdsLoaded || !browser.commands.onChanged) refreshCommands().catch(showError);
+      if (!accessLoaded) renderAccess().catch(showError);
     },
   };
 })();

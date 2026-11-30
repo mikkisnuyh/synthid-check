@@ -5,8 +5,9 @@
  * a cross-origin frame drop into its parent, so a zone in the top frame couldn't receive those drops.
  * In a frame, it goes in the corner of the part of the frame that is on screen.
  *
- * All listeners sit on window in the capture phase and are added at document_start, so they run before
- * the page's own window listeners and a page can't swallow drops meant for the zone.
+ * All drag listeners sit on window in the capture phase and are added at document_start, so they run before
+ * the page's own window listeners and a page can't swallow drops meant for the zone. The mouse listeners
+ * are added only while the zone is shown, so idle pages get no per-mousemove callbacks.
  */
 (function () {
   "use strict";
@@ -69,6 +70,10 @@
   // A drop counts only after the pointer entered the zone from elsewhere on the page,
   // so releasing a drag in place can't start a check.
   let armed = false;
+  // Whether the zone has the "over" class, so dragover (fired constantly) doesn't rewrite it.
+  let isOver = false;
+  // Whether the mousemove/mouseup listeners are added.
+  let mouseWatch = false;
   // Bumped by every dragstart and hide, so a stale deferred show does nothing.
   let generation = 0;
   let showTimer = null;
@@ -260,6 +265,7 @@
     if (!ensure()) return false;
     try {
       zone.classList.remove("over");
+      isOver = false;
       place(area, point, corner);
       const parent = container();
       if (host.parentNode !== parent) parent.appendChild(host);
@@ -283,6 +289,8 @@
     removeProbe();
     dragged = null;
     armed = false;
+    isOver = false;
+    watchMouse(false);
     if (!host) return;
     try {
       if (zone.matches(":popover-open")) zone.hidePopover();
@@ -350,7 +358,10 @@
         if (gen !== generation) return;
         visibleArea((area) => {
           if (gen !== generation || !area) return;
-          if (show(area, point, corner)) dragged = media;
+          if (show(area, point, corner)) {
+            dragged = media;
+            watchMouse(true);
+          }
         });
       });
     }, 0);
@@ -369,7 +380,11 @@
     if (!dragged || !zone || !e.isTrusted) return;
     const over = isZone(e.target);
     if (!over) armed = true;
-    zone.classList.toggle("over", over && armed);
+    const next = over && armed;
+    if (next !== isOver) {
+      zone.classList.toggle("over", next);
+      isOver = next;
+    }
     if (!over || !armed) return;
     e.preventDefault();
     e.stopImmediatePropagation();
@@ -382,7 +397,10 @@
 
   function onDragLeave(e) {
     if (!dragged || !zone || !e.isTrusted) return;
-    if (isZone(e.target)) zone.classList.remove("over");
+    if (isZone(e.target)) {
+      zone.classList.remove("over");
+      isOver = false;
+    }
   }
 
   function onDrop(e) {
@@ -418,6 +436,15 @@
     if (e.type === "mouseup" || e.buttons === 0) hide();
   }
 
+  function watchMouse(on) {
+    if (on === mouseWatch) return;
+    mouseWatch = on;
+    const method = on ? "addEventListener" : "removeEventListener";
+    window[method]("mousemove", onMouse, true);
+    window[method]("mouseup", onMouse, true);
+  }
+
+  // mousemove/mouseup are not here: watchMouse adds them only while the zone is shown.
   const LISTENERS = [
     ["dragstart", onDragStart],
     ["dragenter", onDragEnterOrOver],
@@ -425,13 +452,12 @@
     ["dragleave", onDragLeave],
     ["drop", onDrop],
     ["dragend", onDragEndOrPageHide],
-    ["mousemove", onMouse],
-    ["mouseup", onMouse],
     ["pagehide", onDragEndOrPageHide],
   ];
 
   function removeListeners() {
     for (const [type, fn] of LISTENERS) window.removeEventListener(type, fn, true);
+    watchMouse(false);
   }
 
   for (const [type, fn] of LISTENERS) window.addEventListener(type, fn, true);

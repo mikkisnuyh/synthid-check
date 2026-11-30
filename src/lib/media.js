@@ -93,9 +93,21 @@
   const MAX_NAME_LENGTH = 100;
   const MAX_BYTES = 200 * 1024 * 1024;
 
+  const ACCEPTED_SET = new Set(ACCEPTED_EXTENSIONS);
+  const HAS_FROM_BASE64 = typeof Uint8Array.fromBase64 === "function";
+  const NON_ASCII_WS = /[^\S \t\n\f\r]/;
+  const TEXT_ENCODER = new TextEncoder();
+  const HEX = new Int8Array(128).fill(-1);
+  for (let i = 0; i < 10; i++) HEX[48 + i] = i;
+  for (let i = 0; i < 6; i++) {
+    HEX[65 + i] = 10 + i;
+    HEX[97 + i] = 10 + i;
+  }
+
   function normalizeMime(mime) {
     if (typeof mime !== "string") return "";
-    const bare = mime.split(";")[0].trim().toLowerCase();
+    const semi = mime.indexOf(";");
+    const bare = (semi < 0 ? mime : mime.slice(0, semi)).trim().toLowerCase();
     return lookup(MIME_ALIASES, bare) || bare;
   }
 
@@ -108,7 +120,7 @@
   }
 
   function isAcceptedExtension(ext) {
-    return ACCEPTED_EXTENSIONS.includes(String(ext || "").toLowerCase());
+    return ACCEPTED_SET.has(String(ext || "").toLowerCase());
   }
 
   function canonicalExtension(ext) {
@@ -116,23 +128,30 @@
   }
 
   function dataUrlMime(url) {
-    const comma = url.indexOf(",");
-    const meta = url.slice(5, comma < 0 ? undefined : comma);
-    return normalizeMime(meta.split(";")[0]);
+    const comma = url.indexOf(",", 5);
+    const semi = url.indexOf(";", 5);
+    const end = semi >= 0 && (comma < 0 || semi < comma) ? semi : comma;
+    return normalizeMime(end < 0 ? url.slice(5) : url.slice(5, end));
   }
 
   // Last path segment of a URL, decoded, without query or hash.
   function lastPathSegment(url) {
     if (typeof url !== "string" || !url) return "";
+    if (/^\s*(data|blob):/i.test(url)) return "";
     let path;
     try {
       const u = new URL(url);
       if (u.protocol === "blob:" || u.protocol === "data:") return "";
       path = u.pathname;
     } catch {
-      path = url.split(/[?#]/)[0];
+      const q = url.indexOf("?");
+      const h = url.indexOf("#");
+      const end = q < 0 ? h : h < 0 ? q : Math.min(q, h);
+      path = end < 0 ? url : url.slice(0, end);
     }
-    const segment = path.split("/").pop() || "";
+    const slash = path.lastIndexOf("/");
+    const segment = slash < 0 ? path : path.slice(slash + 1);
+    if (!segment || segment.indexOf("%") === -1) return segment;
     try {
       return decodeURIComponent(segment);
     } catch {
@@ -158,7 +177,9 @@
     const type = normalizeMime(mime);
     if (lookup(MIME_TO_EXTENSION, type)) return true;
     if (!GENERIC_MIME.has(type)) return false;
-    const ext = splitName(String(fileName || "").split(/[\\/]/).pop()).ext;
+    const name = String(fileName || "");
+    const slash = Math.max(name.lastIndexOf("/"), name.lastIndexOf("\\"));
+    const ext = splitName(slash < 0 ? name : name.slice(slash + 1)).ext;
     return isAcceptedExtension(ext);
   }
 
@@ -199,22 +220,43 @@
   }
 
   function percentDecodeToBytes(str) {
-    const bytes = [];
-    const encoder = new TextEncoder();
-    // Walk by code point: encoding the halves of a surrogate pair separately
-    // would turn one astral character into two U+FFFD replacement characters.
-    for (let i = 0; i < str.length; ) {
-      const hex = str.slice(i + 1, i + 3);
-      if (str[i] === "%" && /^[0-9a-fA-F]{2}$/.test(hex)) {
-        bytes.push(parseInt(hex, 16));
-        i += 3;
-        continue;
+    if (str.indexOf("%") === -1) return TEXT_ENCODER.encode(str);
+    const len = str.length;
+    let out = new Uint8Array(len);
+    let pos = 0;
+    for (let i = 0; i < len; i++) {
+      const code = str.charCodeAt(i);
+      if (code === 37 && i + 2 < len) {
+        const c1 = str.charCodeAt(i + 1);
+        const c2 = str.charCodeAt(i + 2);
+        if (c1 < 128 && c2 < 128) {
+          const hi = HEX[c1];
+          const lo = HEX[c2];
+          if (hi >= 0 && lo >= 0) {
+            out[pos++] = (hi << 4) | lo;
+            i += 2;
+            continue;
+          }
+        }
       }
-      const ch = String.fromCodePoint(str.codePointAt(i));
-      for (const b of encoder.encode(ch)) bytes.push(b);
-      i += ch.length;
+      if (code < 0x80) {
+        out[pos++] = code;
+      } else {
+        let j = i + 1;
+        while (j < len && str.charCodeAt(j) >= 0x80) j++;
+        const encoded = TEXT_ENCODER.encode(str.slice(i, j));
+        const needed = pos + encoded.length + (len - j);
+        if (needed > out.length) {
+          const next = new Uint8Array(Math.max(out.length * 2, needed));
+          next.set(out.subarray(0, pos));
+          out = next;
+        }
+        out.set(encoded, pos);
+        pos += encoded.length;
+        i = j - 1;
+      }
     }
-    return new Uint8Array(bytes);
+    return pos === out.length ? out : out.subarray(0, pos);
   }
 
   function parseDataUrl(dataUrl) {
@@ -224,16 +266,25 @@
     // As in fetch's data: URL processor, the fragment is not part of the body.
     const hash = dataUrl.indexOf("#");
     const end = hash < 0 ? dataUrl.length : hash;
-    const comma = dataUrl.indexOf(",");
+    const comma = dataUrl.indexOf(",", 5);
     if (comma < 0 || comma > end) throw new Error("Malformed data: URL");
-    const params = dataUrl.slice(5, comma).split(";").map((p) => p.trim());
-    const isBase64 = params.length > 1 && params[params.length - 1].toLowerCase() === "base64";
-    const type = normalizeMime(params[0]) || "text/plain";
+    const semi = dataUrl.indexOf(";", 5);
+    let isBase64 = false;
+    let type;
+    if (semi >= 0 && semi < comma) {
+      type = normalizeMime(dataUrl.slice(5, semi)) || "text/plain";
+      const lastSemi = dataUrl.lastIndexOf(";", comma - 1);
+      isBase64 = dataUrl.slice(lastSemi + 1, comma).trim().toLowerCase() === "base64";
+    } else {
+      type = normalizeMime(dataUrl.slice(5, comma)) || "text/plain";
+    }
     return { type, isBase64, start: comma + 1, end };
   }
 
   const isHexAt = (s, i) => /^[0-9a-fA-F]{2}$/.test(s.slice(i, i + 2));
   const BASE64_CHAR = /[A-Za-z0-9+/]/;
+  const NOT_BASE64_OR_PAD = /[^A-Za-z0-9+/=]/;
+  const NOT_ASCII = /[^\u0000-\u007f]/;
 
   // Size of the body dataUrlToBlob would produce, counted without decoding (or
   // allocating) anything, so an oversized data: URL can be refused up front.
@@ -241,6 +292,17 @@
   // as if valid (dataUrlToBlob still rejects it).
   function dataUrlByteLength(dataUrl) {
     const { isBase64, start, end } = parseDataUrl(dataUrl);
+    const pct = dataUrl.indexOf("%", start);
+    if (pct < 0 || pct >= end) {
+      // Common case, no escapes: one native scan instead of a per-character walk.
+      const body = dataUrl.slice(start, end);
+      if (isBase64 && !NOT_BASE64_OR_PAD.test(body)) {
+        let pad = 0;
+        for (let k = body.indexOf("="); k !== -1; k = body.indexOf("=", k + 1)) pad++;
+        return Math.floor(((body.length - pad) * 3) / 4);
+      }
+      if (!isBase64 && !NOT_ASCII.test(body)) return body.length;
+    }
     let n = 0;
     for (let i = start; i < end; ) {
       if (dataUrl[i] === "%" && isHexAt(dataUrl, i + 1)) {
@@ -262,14 +324,30 @@
 
     let bytes;
     if (isBase64) {
-      let decoded;
       try {
-        decoded = atob(decodeURIComponent(payload).replace(/\s+/g, ""));
+        const raw = payload.indexOf("%") === -1 ? payload : decodeURIComponent(payload);
+        if (HAS_FROM_BASE64) {
+          try {
+            bytes = Uint8Array.fromBase64(raw);
+          } catch (e) {
+            if (!NON_ASCII_WS.test(raw)) throw e;
+            bytes = Uint8Array.fromBase64(raw.replace(/\s+/g, ""));
+          }
+        } else {
+          let bin;
+          try {
+            bin = atob(raw);
+          } catch (e) {
+            if (!NON_ASCII_WS.test(raw)) throw e;
+            bin = atob(raw.replace(/\s+/g, ""));
+          }
+          const len = bin.length;
+          bytes = new Uint8Array(len);
+          for (let i = 0; i < len; i++) bytes[i] = bin.charCodeAt(i);
+        }
       } catch {
         throw new Error("Malformed base64 in data: URL");
       }
-      bytes = new Uint8Array(decoded.length);
-      for (let i = 0; i < decoded.length; i++) bytes[i] = decoded.charCodeAt(i);
     } else {
       bytes = percentDecodeToBytes(payload);
     }
@@ -277,6 +355,7 @@
   }
 
   function originPattern(url) {
+    if (typeof url !== "string" || !/^\s*https?:/i.test(url)) return null;
     let u;
     try {
       u = new URL(url);

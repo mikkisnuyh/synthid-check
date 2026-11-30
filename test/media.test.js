@@ -126,6 +126,22 @@ test("dataUrlToBlob: base64 and percent-encoded", async () => {
   assert.equal(await bare.text(), "hi");
 });
 
+test("dataUrlToBlob: percent-encoded non-ASCII runs with trailing ASCII bytes", async () => {
+  for (const [url, expected] of [
+    ["data:text/plain,%€€€€€€aaaa", "%€€€€€€aaaa"],
+    ["data:text/plain,%€€€€€€€€€€aa", "%€€€€€€€€€€aa"],
+    ["data:text/plain,%20€€€€€€%21z", " €€€€€€!z"],
+  ]) {
+    const blob = Media.dataUrlToBlob(url);
+    assert.equal(blob.type, "text/plain");
+    assert.equal(await blob.text(), expected);
+    assert.deepEqual(
+      new Uint8Array(await blob.arrayBuffer()),
+      new TextEncoder().encode(expected),
+    );
+  }
+});
+
 test("dataUrlToBlob: throws on malformed input", () => {
   assert.throws(() => Media.dataUrlToBlob("https://x.example/a.png"));
   assert.throws(() => Media.dataUrlToBlob("data:image/png;base64"));
