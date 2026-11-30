@@ -113,7 +113,10 @@ function refreshSiteAccess() {
 }
 refreshSiteAccess();
 for (const [ev, val] of [[browser.permissions.onAdded, true], [browser.permissions.onRemoved, false]]) {
-  ev.addListener((p) => { if (hasAllSites(p?.origins)) setSiteAccess(val); refreshSiteAccess(); });
+  ev.addListener((p) => {
+    if (hasAllSites(p?.origins)) { setSiteAccess(val); if (val) { syncDropZone(); injectDropZone(); } }
+    refreshSiteAccess();
+  });
 }
 
 function requestSiteAccess() {
@@ -189,7 +192,7 @@ menus.onShown?.addListener((info) => {
   menus.update("find-media", { visible: !hasMedia }).then(() => menus.refresh()).catch((e) => warn("updating the menu failed", e));
 });
 
-browser.runtime.onInstalled.addListener(() => { createMenus(); syncDropZone(true); injectContextTarget(); });
+browser.runtime.onInstalled.addListener(() => { createMenus(); syncDropZone(true); injectDropZone(); injectContextTarget(); });
 browser.runtime.onStartup.addListener(() => {
   createMenus();
   Pending.clear().catch((e) => warn("clearing pending files failed", e));
@@ -283,7 +286,33 @@ function syncDropZone(refresh = false) {
 }
 
 syncDropZone();
-browser.storage.onChanged.addListener((c, area) => area === "sync" && c && "dropZone" in c && syncDropZone());
+browser.storage.onChanged.addListener((c, area) => {
+  if (area !== "sync" || !c || !("dropZone" in c)) return;
+  syncDropZone();
+  if (c.dropZone?.oldValue === false && c.dropZone.newValue !== false) injectDropZone();
+});
+
+// A registered script only runs in pages loaded after it can: tabs already open when the extension is
+// installed or updated, the drop zone is turned back on, or access to all sites is granted get it here.
+// The script ignores a second load. Pages that can't be scripted (or are discarded) get it on their next load.
+const dropZoneOff = async () => (await getSettings()).dropZone === false;
+async function injectDropZone() {
+  if (!(await dropZoneSync) || (await dropZoneOff())) return;
+  const isSynthid = (u) => String(u || "").startsWith(SYNTHID_URL);
+  const tabs = (await browser.tabs.query({}).catch((e) => (warn("listing tabs failed", e), [])))
+    .filter((t) => !t.discarded && !isSynthid(t.url) && !isSynthid(t.pendingUrl));
+  const loaded = (await Promise.all(tabs.map((t) =>
+    exec({ tabId: t.id, allFrames: true }, { files: DROP_ZONE_SCRIPT.js }).then(() => t.id, () => null)))).filter((id) => id != null);
+  // Turned off while loading: a page that got it after the change never saw the change, so switch it off.
+  if (!loaded.length || !(await dropZoneOff())) return;
+  await Promise.all(loaded.map((tabId) =>
+    exec({ tabId, allFrames: true }, {
+      func: () => {
+        const z = globalThis.SynthIDDropZone;
+        if (Object.prototype.toString.call(z) === "[object Object]" && typeof z.disable === "function") z.disable();
+      },
+    }).catch(() => {})));
+}
 
 // Per-tab generation so an older overlapping check can't hide or overwrite a newer check's notice.
 const acquireGens = new Map();

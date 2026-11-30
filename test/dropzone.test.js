@@ -317,6 +317,34 @@ test("storage.onChanged for dropZoneCorner makes the next drag re-read it", asyn
   await startDrag(w);
   assert.deepEqual([storage.gets.length, Boolean(hostEl(w))], [2, true]);
 });
+test("SynthIDDropZone.disable hides a shown zone and stops later drags; turning it on again resumes", async () => {
+  const storage = makeStorage(), w = await dragged(IMG, { storage });
+  assert.ok(hostEl(w));
+  w.SynthIDDropZone.disable();
+  assert.equal(hostEl(w), null);
+  await startDrag(w);
+  assert.equal(hostEl(w), null);
+  storage.change({ dropZone: { oldValue: false, newValue: true } });
+  await startDrag(w);
+  assert.ok(hostEl(w));
+});
+test("a late SynthIDDropZone.disable after the page heard a newer setting change is ignored", async () => {
+  const storage = makeStorage(), w = setup(IMG, { storage });
+  storage.change({ dropZone: { oldValue: false, newValue: true } });
+  w.SynthIDDropZone.disable();
+  await startDrag(w);
+  assert.ok(hostEl(w), "still on");
+  storage.change({ dropZone: { oldValue: true, newValue: false } });
+  await startDrag(w);
+  assert.equal(hostEl(w), null, "turning it off still works");
+});
+test("nothing loads on synthid.com, which the registered script excludes", async () => {
+  dom = new JSDOM(`<!doctype html><html><body>${IMG}</body></html>`, { url: "https://synthid.com/upload", runScripts: "outside-only" });
+  const w = initWin(dom.window, 1024, 768, makeStorage());
+  assert.equal(w.SynthIDDropZone, undefined);
+  await startDrag(w);
+  assert.equal(hostEl(w), null);
+});
 test("turning the drop zone off hides a shown zone and stops later drags; turning it on again resumes", async () => {
   const storage = makeStorage(), w = await dragged(IMG, { storage });
   storage.change({ dropZone: { newValue: false } }, "local");

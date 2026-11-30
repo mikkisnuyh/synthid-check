@@ -3,6 +3,8 @@
   "use strict";
   const existing = globalThis.SynthIDDropZone;
   if (Object.prototype.toString.call(existing) === "[object Object]" && typeof existing.hide === "function") return;
+  // The registered script excludes synthid.com; a load into an open tab's frames can't.
+  try { if (globalThis.location.origin === "https://synthid.com") return; } catch {}
 
   const HTML_NS = "http://www.w3.org/1999/xhtml", SVG_NS = "http://www.w3.org/2000/svg";
   const CORNERS = ["top-right", "bottom-right", "top-left", "bottom-left"], DEFAULT_CORNER = CORNERS[0];
@@ -29,7 +31,7 @@
     @media (prefers-reduced-motion: reduce) { .zone { transition: none; } .zone.over { transform: none; } }`;
 
   let host = null, zone = null, dragged = null, armed = false, isOver = false, mouseWatch = false;
-  let generation = 0, showTimer = null, probe = null, cornerSetting = null, enabled = true;
+  let generation = 0, showTimer = null, probe = null, cornerSetting = null, enabled = true, heardSetting = false;
 
   const isZone = (target) => host !== null && target === host;
   const rootEl = () => document.documentElement || document.body;
@@ -54,7 +56,9 @@
     browser.storage.onChanged.addListener((c, area) => {
       if (area !== "sync" || !c) return;
       if ("dropZoneCorner" in c) cornerSetting = null;
-      if ("dropZone" in c && !(enabled = c.dropZone.newValue !== false)) hide();
+      if (!("dropZone" in c)) return;
+      heardSetting = true;
+      if (!(enabled = c.dropZone.newValue !== false)) hide();
     });
   } catch {}
 
@@ -210,5 +214,7 @@
   };
   for (const [type, fn] of LISTENERS) window.addEventListener(type, fn, true);
 
-  globalThis.SynthIDDropZone = { hide };
+  // disable: the drop zone was turned off before this page could hear about it; turning it on resumes.
+  // Once a change has been heard, this page is up to date and a late disable is stale.
+  globalThis.SynthIDDropZone = { hide, disable: () => { if (!heardSetting) { enabled = false; hide(); } } };
 })();

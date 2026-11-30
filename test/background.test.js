@@ -252,6 +252,7 @@ const attach = (env, signInRequired, sender) => env.send({ type: "synthid:attach
 const clear = (env, sender) => env.send({ type: "synthid:clear" }, sender);
 const funcCall = (env) => env.calls.executeScript.find((d) => d.func);
 const injected = (env, file) => env.calls.executeScript.find((d) => (d.files || []).includes(file));
+const injections = (env, file) => env.calls.executeScript.filter((d) => (d.files || []).includes(file));
 const logCount = (env, op) => env.scriptingLog.filter((x) => x === op).length;
 const changesLog = (env) => env.scriptingLog.filter((x) => x !== "get");
 const installed = (env, reason = "install") => (env.events.onInstalled.fire({ reason }), waitMenus(env));
@@ -634,19 +635,20 @@ test("Chrome: onInstalled loads context-target.js into the tabs that are already
   env.addTab({ id: 2, url: "chrome://settings/" });
   env.scriptHandler = (d) => (d.target.tabId === 2 ? rejects("Cannot access a chrome:// URL") : [{}]);
   env.events.onInstalled.fire({ reason: "update" });
-  await waitFor(() => env.calls.executeScript.length === 2, "two injections");
-  const files = ["src/content/context-target.js"];
-  env.calls.executeScript.forEach((d, i) => assertProps(d, { target: { tabId: i + 1, allFrames: true }, files }));
+  const files = ["src/content/context-target.js"], calls = () => injections(env, files[0]);
+  await waitFor(() => calls().length === 2, "two injections");
+  calls().forEach((d, i) => assertProps(d, { target: { tabId: i + 1, allFrames: true }, files }));
   await tick();
   await check(env, { consoleWarn: 0 });
 });
-test("Firefox: onInstalled injects nothing into open tabs", async () => {
+test("Firefox: onInstalled doesn't load context-target.js into open tabs", async () => {
   const env = await loadBackground();
   env.addTab({ id: 1 });
   await installed(env, "update");
-  await tick();
-  await check(env, { executeScript: 0 });
+  await ticks(3);
+  assert.deepEqual(injections(env, "src/content/context-target.js"), []);
 });
+
 const sameOriginMedia = { kind: "image", url: SAME_ORIGIN_PNG, isBlob: false, isMediaSource: false };
 scenario("find-media on a page whose media is same-origin still works when the background fetch is unavailable", {
   ...DECLINED, click: findClick(42), wait: "synthid",
@@ -864,6 +866,96 @@ async function registered(opts) {
 }
 const setDropZone = (env, newValue, change = { newValue }) =>
   (env.syncStorage.dropZone = newValue, env.events.storageOnChanged.fire({ dropZone: change }, "sync"));
+
+// ---- Drop zone in tabs that were already open ----
+const dropZoneTabs = (env) => injections(env, "src/content/dropzone.js").map((d) => d.target.tabId).sort((a, b) => a - b);
+const disableCalls = (env) => env.calls.executeScript.filter((d) => d.func && /SynthIDDropZone/.test(String(d.func)));
+// Tab 1 a page, tab 2 a page that can't be scripted, tab 3 synthid.com, tab 4 discarded, tab 5 on its way to synthid.com.
+function openTabs(env) {
+  env.addTab({ id: 1, active: false });
+  env.addTab({ id: 2, url: "about:addons" });
+  env.addTab({ id: 3, url: "https://synthid.com/" });
+  env.addTab({ id: 4, discarded: true });
+  env.addTab({ id: 5, url: "", pendingUrl: "https://synthid.com/" });
+  env.scriptHandler = (d) => (d.target.tabId === 2 ? rejects("Missing host permission for the tab") : [{}]);
+}
+for (const [name, opts, trigger] of [
+  ["installing or updating", {}, (env) => env.events.onInstalled.fire({ reason: "update" })],
+  ["turning the drop zone back on", DROP_ZONE_OFF, (env) => setDropZone(env, true, { oldValue: false, newValue: true })],
+  ["granting access to all sites", { allSites: false }, (env) => env.grant(ALL_URLS)],
+  ["granting access to *://*/*", { allSites: false }, (env) => env.grant("*://*/*")],
+]) {
+  test(`drop zone: ${name} loads it into open tabs, all frames, except synthid.com and discarded tabs`, async () => {
+    const env = await loadBackground(opts);
+    openTabs(env);
+    trigger(env);
+    await waitFor(() => dropZoneTabs(env).length === 2, "two injections");
+    await ticks(3);
+    assert.deepEqual(dropZoneTabs(env), [1, 2]);
+    for (const d of injections(env, "src/content/dropzone.js")) {
+      assertProps(d, { target: { tabId: d.target.tabId, allFrames: true }, files: DROP_ZONE_DEFINITION.js, injectImmediately: true });
+    }
+    assert.deepEqual(disableCalls(env), [], "still on: nothing switched off");
+    await check(env, { consoleWarn: 0 });
+  });
+}
+for (const [name, trigger] of [
+  ["installing while it is off", (env) => env.events.onInstalled.fire({ reason: "install" })],
+  ["granting access while it is off", (env) => env.grant(ALL_URLS)],
+]) {
+  test(`drop zone: ${name} loads nothing into open tabs`, async () => {
+    const env = await loadBackground({ ...DROP_ZONE_OFF, allSites: false });
+    openTabs(env);
+    trigger(env);
+    await ticks(5);
+    assert.deepEqual(dropZoneTabs(env), []);
+  });
+}
+test("drop zone: only an off-to-on change or an all-sites grant loads it into open tabs", async () => {
+  const env = await registered({ allSites: false });
+  openTabs(env);
+  setDropZone(env, true, { oldValue: true, newValue: true });
+  setDropZone(env, true, { newValue: true });
+  await env.grant("https://cdn.example.com/*");
+  setDropZone(env, false, { oldValue: true, newValue: false });
+  await ticks(5);
+  assert.deepEqual(dropZoneTabs(env), []);
+});
+test("drop zone: turned off while it loads into open tabs, the tabs that got it switch it off", async () => {
+  const env = await registered();
+  openTabs(env);
+  const scriptHandler = env.scriptHandler;
+  env.scriptHandler = (d) => {
+    // The change lands while the files load: pages that got them later never hear about it.
+    if (d.files && env.syncStorage.dropZone !== false) setDropZone(env, false, { oldValue: true, newValue: false });
+    return scriptHandler(d);
+  };
+  env.events.onInstalled.fire({ reason: "update" });
+  await waitFor(() => disableCalls(env).length === 1, "switch-off");
+  await ticks(3);
+  assert.deepEqual(disableCalls(env).map((d) => d.target), [{ tabId: 1, allFrames: true }], "only where it loaded");
+  let disabled = 0;
+  const call = { args: [], ...disableCalls(env)[0] };
+  runInjected(call, { SynthIDDropZone: { disable: () => disabled++ }, Object });
+  runInjected(call, { Object });
+  // A page element named SynthIDDropZone (a frame where the script didn't load) is not called.
+  runInjected(call, { SynthIDDropZone: Object.assign(() => {}, { disable: () => disabled++ }), Object });
+  runInjected(call, { SynthIDDropZone: { disable: {} }, Object });
+  assert.equal(disabled, 1);
+  await check(env, { consoleWarn: 0 });
+});
+test("drop zone: granting access re-syncs a registration that failed before loading it into open tabs", async () => {
+  const env = await registered({ allSites: false });
+  openTabs(env);
+  env.registeredScripts.clear();
+  const original = env.browser.scripting.registerContentScripts;
+  env.browser.scripting.registerContentScripts = async () => { throw new Error("registration failed"); };
+  assert.deepEqual(await fromPopup(env, { type: "synthid:syncDropZone" }), { ok: false });
+  env.browser.scripting.registerContentScripts = original;
+  await env.grant(ALL_URLS);
+  await waitFor(() => dropZoneTabs(env).length === 2, "two injections");
+  assert.deepEqual([...env.registeredScripts.values()], [DROP_ZONE_DEFINITION]);
+});
 
 test("drop zone: registered on load with the exact definition by default", async () => {
   const env = await registered();
