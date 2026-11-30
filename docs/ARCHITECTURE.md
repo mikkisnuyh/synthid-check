@@ -19,7 +19,7 @@ MV3 Firefox/Chrome extension (no build step for Firefox; `scripts/build-chrome.j
 | `src/lib/pending.js` | background | `SynthIDPending`: IndexedDB store (`synthid-check`/`pending`, key `tabId`, 10-min TTL). |
 | `src/background.js` | background / SW | Menus, picker/drop-zone registration, permissions, download/validation, tab opening, messaging. |
 | `src/content/resolve.js` | on demand / drop zone | `SynthIDResolve`: `fromElement`, `fromPoint`, `readBlobUrl` (with revoked-blob canvas PNG fallback). |
-| `src/content/dropzone.js` | registered while `dropZone` is on | `SynthIDDropZone`: closed shadow-DOM popover drop target in source frame, viewport/iframe intersection clamped. |
+| `src/content/dropzone.js` | registered while `dropZone` is on; also loaded into open tabs on install/update, off→on, and an all-sites grant | `SynthIDDropZone`: closed shadow-DOM popover drop target in source frame, viewport/iframe intersection clamped. |
 | `src/content/picker.js` | on demand | `SynthIDPicker`: hover highlight, click to pick (`!isTrusted` ignored), Esc to cancel. |
 | `src/content/context-target.js` | Chrome manifest content script | `SynthIDContextTarget`: one-shot `WeakRef` to last trusted `contextmenu` target. |
 | `src/content/banner.js` | synthid.com & notices | `SynthIDBanner`: closed shadow-DOM status/action banner (`textContent` only, no `innerHTML`). |
