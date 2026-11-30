@@ -132,3 +132,85 @@ test("readBlobUrl reports failure", async () => {
   assert.equal(res.ok, false);
   assert.equal(typeof res.error, "string");
 });
+
+test("srcset: commas inside the first URL don't split it", () => {
+  for (const [srcset, url] of [
+    ["https://x.example/img.jpg?w=1,2 1x, b.jpg 2x", "https://x.example/img.jpg?w=1,2"],
+    ["https://x.example/img.jpg?w=1,2", "https://x.example/img.jpg?w=1,2"],
+    ["data:image/png;base64,iVBORw0KGgo= 1x, b.jpg 2x", "data:image/png;base64,iVBORw0KGgo="],
+    ["a.jpg, b.jpg 2x", "https://example.com/dir/a.jpg"],
+    ["a.jpg,, b.jpg 2x", "https://example.com/dir/a.jpg"],
+    ["  ,\n a.jpg 1x,b.jpg 2x", "https://example.com/dir/a.jpg"],
+    ["a.jpg 100w, b.jpg 200w", "https://example.com/dir/a.jpg"],
+    ["a.jpg 1x (future, descriptor), b.jpg 2x", "https://example.com/dir/a.jpg"],
+  ]) {
+    const doc = setup(`<picture id="p"><source></picture>`);
+    doc.querySelector("source").setAttribute("srcset", srcset);
+    assert.equal(R.fromElement(doc.getElementById("p")).url, url, srcset);
+  }
+});
+
+test("right-click on the page itself (body, html) doesn't hit-test the viewport center", () => {
+  const doc = setup('<img id="i" src="a.png">');
+  let called = false;
+  doc.elementsFromPoint = () => {
+    called = true;
+    return [doc.getElementById("i"), doc.body, doc.documentElement];
+  };
+  for (const el of [doc.body, doc.documentElement]) {
+    el.getBoundingClientRect = () => ({ left: 0, top: 0, width: 1000, height: 800 });
+    assert.equal(R.fromElement(el), null);
+  }
+  assert.equal(called, false);
+  // A page background image is still found.
+  doc.body.style.backgroundImage = "url(bg.jpg)";
+  assert.equal(R.fromElement(doc.body).url, "https://example.com/dir/bg.jpg");
+});
+
+test("media inside open shadow roots (nested) is found under the point", () => {
+  const doc = setup('<div id="host"></div><img id="behind" src="behind.png">');
+  const host = doc.getElementById("host");
+  const outer = host.attachShadow({ mode: "open" });
+  outer.innerHTML = '<span id="inner-host"></span>';
+  const innerHost = outer.getElementById("inner-host");
+  const inner = innerHost.attachShadow({ mode: "open" });
+  inner.innerHTML = '<img id="deep" src="deep.png">';
+  const deep = inner.getElementById("deep");
+  const behind = doc.getElementById("behind");
+  // Each scope lists its own elements, retargeted, plus the light-DOM ancestors.
+  doc.elementsFromPoint = () => [host, behind, doc.body, doc.documentElement];
+  outer.elementsFromPoint = () => [innerHost, host, doc.body, doc.documentElement];
+  inner.elementsFromPoint = () => [deep, innerHost, host, doc.body, doc.documentElement];
+  assert.equal(R.fromPoint(5, 5).url, "https://example.com/dir/deep.png");
+  // An overlay host over a web component: fromElement finds it too.
+  const o = doc.createElement("div");
+  doc.body.append(o);
+  o.getBoundingClientRect = () => ({ left: 0, top: 0, width: 10, height: 10 });
+  doc.elementsFromPoint = () => [o, host, behind, doc.body, doc.documentElement];
+  assert.equal(R.fromElement(o).url, "https://example.com/dir/deep.png");
+  // Closed or missing shadow roots: falls through to what is behind.
+  inner.elementsFromPoint = () => [innerHost, host];
+  assert.equal(R.fromPoint(5, 5).url, "https://example.com/dir/behind.png");
+});
+
+test("page elements named SynthIDResolve or module don't stop the script or get written to", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const src = fs.readFileSync(path.join(__dirname, "../src/content/resolve.js"), "utf8");
+  const page = new JSDOM(
+    '<!doctype html><body><div id="SynthIDResolve"></div><div id="module"></div><img id="i" src="a.png"></body>',
+    { url: "https://example.com/", runScripts: "outside-only" },
+  );
+  const w = page.window;
+  assert.equal(w.SynthIDResolve, w.document.getElementById("SynthIDResolve"), "named property shadows the global");
+  w.eval(src);
+  assert.equal(Object.prototype.toString.call(w.SynthIDResolve), "[object Object]");
+  assert.equal(typeof w.SynthIDResolve.fromElement, "function");
+  assert.equal(w.document.getElementById("module").exports, undefined, "the element was not written to");
+  assert.equal(w.SynthIDResolve.fromElement(w.document.getElementById("i")).url, "https://example.com/a.png");
+  // Loading again keeps the first instance.
+  const first = w.SynthIDResolve;
+  w.eval(src);
+  assert.equal(w.SynthIDResolve, first);
+  w.close();
+});

@@ -1,15 +1,25 @@
 (function () {
-  if (typeof globalThis.SynthIDPicker?.start === "function") return;
+  // Only our own plain object counts: a page element named "SynthIDPicker" (window named property)
+  // is not the picker, and instanceof fails across realms.
+  const existing = globalThis.SynthIDPicker;
+  if (Object.prototype.toString.call(existing) === "[object Object]" && typeof existing.start === "function") return;
+
+  // Namespaced, so the elements are HTML (with .style) in XML and SVG documents too.
+  const HTML_NS = "http://www.w3.org/1999/xhtml";
+  // Pointer input around the pick click: the page must not react to it.
+  const SWALLOWED = ["mousedown", "mouseup", "pointerdown", "pointerup", "touchstart", "auxclick", "dblclick"];
 
   let active = null;
 
   function start() {
     if (active) return;
+    const root = document.documentElement || document.body;
+    if (!root) return;
 
     const dark = !!(globalThis.matchMedia && globalThis.matchMedia("(prefers-color-scheme: dark)").matches);
     const accent = dark ? "#8ab4f8" : "#1a73e8";
 
-    const outline = document.createElement("div");
+    const outline = document.createElementNS(HTML_NS, "div");
     outline.setAttribute("data-synthid-picker", "outline");
     outline.style.cssText =
       "position:fixed;pointer-events:none;display:none;box-sizing:border-box;margin:0;padding:0;" +
@@ -17,7 +27,7 @@
       "background:" + (dark ? "rgba(138,180,248,0.18)" : "rgba(26,115,232,0.15)") + ";" +
       "box-shadow:0 0 0 1px " + (dark ? "rgba(0,0,0,0.6)" : "rgba(255,255,255,0.8)") + ";";
 
-    const hint = document.createElement("div");
+    const hint = document.createElementNS(HTML_NS, "div");
     hint.setAttribute("data-synthid-picker", "hint");
     hint.textContent = "Click media to check with SynthID · Esc to cancel";
     hint.style.cssText =
@@ -29,7 +39,6 @@
         ? "background:#202124;color:#e8eaed;border:1px solid #5f6368;"
         : "background:#fff;color:#202124;border:1px solid #dadce0;");
 
-    const root = document.documentElement;
     root.appendChild(outline);
     root.appendChild(hint);
 
@@ -62,6 +71,12 @@
     // Pages can dispatch synthetic events; only real user input may pick or cancel.
     function onMouseButton(e) {
       if (!e.isTrusted) return;
+      // A cancelled touchstart would also cancel the tap's click, which is the pick.
+      if (e.type === "touchstart") {
+        e.stopPropagation();
+        e.stopImmediatePropagation();
+        return;
+      }
       swallow(e);
     }
 
@@ -92,14 +107,24 @@
       }
     }
 
+    // Leaving the page, or focus moving elsewhere (e.g. into a frame, where clicks never reach
+    // this window), cancels: the picker must not stay armed with its listeners attached.
+    function onLeave(e) {
+      if (!e.isTrusted) return;
+      // blur also fires for elements inside the page (capture phase); only the window's own counts.
+      if (e.type === "blur" && e.target !== window) return;
+      stop();
+    }
+
     function stop() {
       if (!active) return;
       window.removeEventListener("mousemove", onMove, true);
       window.removeEventListener("click", onClick, true);
       window.removeEventListener("keydown", onKey, true);
-      window.removeEventListener("mousedown", onMouseButton, true);
-      window.removeEventListener("mouseup", onMouseButton, true);
+      for (const type of SWALLOWED) window.removeEventListener(type, onMouseButton, true);
       window.removeEventListener("scroll", hideOutline, true);
+      window.removeEventListener("pagehide", onLeave, true);
+      window.removeEventListener("blur", onLeave, true);
       outline.remove();
       hint.remove();
       active = null;
@@ -108,9 +133,10 @@
     window.addEventListener("mousemove", onMove, true);
     window.addEventListener("click", onClick, true);
     window.addEventListener("keydown", onKey, true);
-    window.addEventListener("mousedown", onMouseButton, true);
-    window.addEventListener("mouseup", onMouseButton, true);
+    for (const type of SWALLOWED) window.addEventListener(type, onMouseButton, true);
     window.addEventListener("scroll", hideOutline, true);
+    window.addEventListener("pagehide", onLeave, true);
+    window.addEventListener("blur", onLeave, true);
     active = { stop };
   }
 

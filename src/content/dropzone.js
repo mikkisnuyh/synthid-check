@@ -10,7 +10,10 @@
  */
 (function () {
   "use strict";
-  if (typeof globalThis.SynthIDDropZone?.hide === "function") return;
+  // Only our own plain object counts: a page element named "SynthIDDropZone" (window named
+  // property) is not ours, and instanceof fails across realms.
+  const existing = globalThis.SynthIDDropZone;
+  if (Object.prototype.toString.call(existing) === "[object Object]" && typeof existing.hide === "function") return;
 
   const HTML_NS = "http://www.w3.org/1999/xhtml";
   const NATIVE_IMAGE = "application/x-moz-nativeimage";
@@ -311,11 +314,27 @@
     return { kind: hit.kind, url: hit.url, isBlob: hit.isBlob, isMediaSource: hit.isMediaSource };
   }
 
+  // After the extension is reloaded or updated, Chrome leaves this script running with its
+  // extension context gone: runtime.id is undefined and runtime calls throw.
+  function contextValid() {
+    try {
+      return !!browser.runtime.id;
+    } catch (e) {
+      return false;
+    }
+  }
+
   function onDragStart(e) {
     // Pages can dispatch synthetic drag events; only a real drag may show the zone.
     if (!e.isTrusted) return;
     hide();
     if (!enabled) return;
+    if (!contextValid()) {
+      // Nothing can be checked from here any more: stop listening.
+      enabled = false;
+      removeListeners();
+      return;
+    }
     const point = { x: e.clientX, y: e.clientY };
     const media = mediaForDrag(e);
     if (!media) return;
@@ -378,7 +397,12 @@
     e.stopImmediatePropagation();
     const media = armed ? dragged : null;
     hide();
-    if (media) browser.runtime.sendMessage({ type: "synthid:dropped", media }).catch(() => {});
+    if (!media) return;
+    try {
+      browser.runtime.sendMessage({ type: "synthid:dropped", media }).catch(() => {});
+    } catch (err) {
+      // Extension context invalidated: the zone is already gone.
+    }
   }
 
   function onDragEndOrPageHide(e) {
@@ -394,15 +418,23 @@
     if (e.type === "mouseup" || e.buttons === 0) hide();
   }
 
-  window.addEventListener("dragstart", onDragStart, true);
-  window.addEventListener("dragenter", onDragEnterOrOver, true);
-  window.addEventListener("dragover", onDragEnterOrOver, true);
-  window.addEventListener("dragleave", onDragLeave, true);
-  window.addEventListener("drop", onDrop, true);
-  window.addEventListener("dragend", onDragEndOrPageHide, true);
-  window.addEventListener("mousemove", onMouse, true);
-  window.addEventListener("mouseup", onMouse, true);
-  window.addEventListener("pagehide", onDragEndOrPageHide, true);
+  const LISTENERS = [
+    ["dragstart", onDragStart],
+    ["dragenter", onDragEnterOrOver],
+    ["dragover", onDragEnterOrOver],
+    ["dragleave", onDragLeave],
+    ["drop", onDrop],
+    ["dragend", onDragEndOrPageHide],
+    ["mousemove", onMouse],
+    ["mouseup", onMouse],
+    ["pagehide", onDragEndOrPageHide],
+  ];
+
+  function removeListeners() {
+    for (const [type, fn] of LISTENERS) window.removeEventListener(type, fn, true);
+  }
+
+  for (const [type, fn] of LISTENERS) window.addEventListener(type, fn, true);
 
   globalThis.SynthIDDropZone = { hide };
 })();

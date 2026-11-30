@@ -1514,11 +1514,12 @@ test("a slow download shows the working notice, then hides it once synthid.com i
   assert.equal(bannerCalls(env, 5)[0].args[0].state, "working");
   assert.equal(env.createdTabs.length, 0);
   await waitFor(() => env.createdTabs.length === 1, "synthid tab", 3000);
-  // hideBanner is a func call with no args.
+  // hideBanner hides only the banner its notices own ("notice"), not synthid.com's.
   await waitFor(
-    () => env.calls.executeScript.some((d) => d.target.tabId === 5 && d.func && !d.args),
+    () => env.calls.executeScript.some((d) => d.target.tabId === 5 && d.func && d.args?.length === 1 && d.args[0] === "notice"),
     "banner hidden",
   );
+  assert.equal(bannerCalls(env, 5)[0].args[0].owner, "notice");
 });
 
 test("a fast download never shows the working notice", async () => {
@@ -1831,4 +1832,288 @@ test("manifest has no options page and every file it references exists", () => {
   ];
   assert.ok(files.length >= 8);
   for (const f of files) assert.ok(fs.existsSync(path.join(ROOT, f)), f);
+});
+
+// ---------------------------------------------------------------------------
+// Invariant regressions
+
+function inContext(env, expr) {
+  return vm.runInContext(expr, env.context);
+}
+
+// Seeds a disk record directly, bypassing the background's put().
+function seedDisk(env, record) {
+  return new Promise((resolve, reject) => {
+    const r = env.indexedDB.open("synthid-check", 1);
+    r.onupgradeneeded = () => r.result.createObjectStore("pending", { keyPath: "tabId" });
+    r.onsuccess = () => {
+      const db = r.result;
+      const tx = db.transaction("pending", "readwrite");
+      tx.objectStore("pending").put(record);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => reject(tx.error);
+    };
+  });
+}
+
+test("notices are shown and hidden as the banner's \"notice\" owner (X6)", async () => {
+  const env = await loadBackground();
+  const tab = env.addTab(sourceTab());
+  await env.send({ type: "synthid:picked", media: null }, { id: EXT_ID, url: PAGE_URL, tab, frameId: 0 });
+  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
+  assert.equal(bannerCalls(env, 5)[0].args[0].owner, "notice");
+
+  // The injected hide passes the owner, and ignores a page element posing as the banner.
+  inContext(env, "hideNotice(5)");
+  const hide = await waitFor(() => env.calls.executeScript.find((d) => d.func && d.args?.[0] === "notice"), "hide");
+  const hidden = [];
+  runInjected(hide, { SynthIDBanner: { hide: (o) => hidden.push(o) }, Object });
+  assert.deepEqual(hidden, ["notice"]);
+  const fake = Object.assign(() => {}, { hide: () => hidden.push("fake") }); // e.g. <embed name=SynthIDBanner>
+  runInjected(hide, { SynthIDBanner: fake });
+  assert.deepEqual(hidden, ["notice"]);
+});
+
+test("a site-access refresh that resolves late can't undo a newer grant (B1)", async () => {
+  const env = await loadBackground();
+  const answers = [];
+  env.browser.permissions.getAll = () => {
+    const origins = [...env.granted];
+    return new Promise((resolve) => answers.push(() => resolve({ permissions: [], origins })));
+  };
+  env.granted.delete(ALL_URLS);
+  env.events.permissionsOnRemoved.fire({ origins: [ALL_URLS] }); // refresh A: sees "revoked"
+  env.granted.add(ALL_URLS);
+  env.events.permissionsOnAdded.fire({ origins: [ALL_URLS] }); // refresh B: sees "granted"
+  assert.equal(answers.length, 2);
+  answers[1]();
+  await tick();
+  answers[0](); // the stale "revoked" answer arrives last
+  await tick();
+  assert.equal(inContext(env, "siteAccess.all"), true);
+
+  // Not "revoked": a click needs no permission prompt.
+  env.fetchHandler = async () => pngResponse();
+  env.click(imageClick(CDN_PNG), env.addTab(sourceTab()));
+  await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
+  assert.equal(env.calls.permissionsRequest.length, 0);
+});
+
+test("an older, overlapping check in the same tab can't clobber the newer one's notice (B4b)", async () => {
+  const env = await loadBackground();
+  const SLOW = "https://cdn.example.com/slow.png";
+  env.fetchHandler = (url) =>
+    url === SLOW
+      ? new Promise((resolve) => setTimeout(() => resolve(new Response("gone", { status: 404 })), 1200))
+      : Promise.resolve(pngResponse());
+  const tab = env.addTab(sourceTab());
+  env.click(imageClick(SLOW), tab);
+  await tick();
+  env.click(imageClick(CDN_PNG), tab);
+  await waitFor(() => env.synthidTabs().length === 1, "synthid tab for the newer check");
+  // The slow check passes its "working" delay and then fails; both stay silent.
+  await new Promise((r) => setTimeout(r, 1500));
+  assert.deepEqual(bannerCalls(env, 5).map((d) => d.args[0].message), []);
+  assert.ok(env.calls.consoleWarn.some((a) => /superseded/.test(a[0])));
+
+  // A third check after both finished is current again and does report.
+  env.click(imageClick(SLOW), tab);
+  await waitFor(() => bannerCalls(env, 5).some((d) => /\(404\)/.test(d.args[0].message)), "404 notice", 4000);
+});
+
+test("synthid:syncDropZone reports a failed registration as ok: false (B9)", async () => {
+  const env = await loadBackground();
+  await tick();
+  env.registeredScripts.clear();
+  env.browser.scripting.registerContentScripts = async () => {
+    throw new Error("registration failed");
+  };
+  assert.deepEqual(await env.send({ type: "synthid:syncDropZone" }, { id: EXT_ID, url: POPUP_URL }), { ok: false });
+});
+
+test("an oversized data: URL is refused before it is decoded (B10)", async () => {
+  const env = await loadBackground();
+  inContext(env, "SynthIDMedia.MAX_BYTES = 16");
+  let decoded = 0;
+  const decode = inContext(env, "SynthIDMedia.dataUrlToBlob");
+  env.context.SynthIDMedia.dataUrlToBlob = (u) => (decoded++, decode(u));
+  const tab = env.addTab(sourceTab());
+  const big = "data:image/png;base64," + Buffer.alloc(17).toString("base64");
+  env.click(imageClick(big), tab);
+  await waitFor(() => bannerCalls(env, 5).length === 1, "too large notice");
+  assert.match(bannerCalls(env, 5)[0].args[0].message, /larger than/);
+  assert.equal(decoded, 0);
+  assert.equal(env.calls.tabsCreate.length, 0);
+});
+
+test("the in-page fetch stops reading past the size cap (B10)", async () => {
+  const env = await loadBackground({ allSites: false, requestResult: false });
+  // Bounded on purpose: a tiny cap and a short, finite body (64 bytes, no
+  // content-length), so a regression fails an assertion instead of buffering.
+  inContext(env, "SynthIDMedia.MAX_BYTES = 16");
+  let cancelled = false;
+  let pulls = 0;
+  let pageResult = null;
+  env.scriptHandler = (d) => {
+    if (!d.func || d.args?.length !== 3) return [{}];
+    const body = new ReadableStream({
+      pull: (c) => (++pulls > 8 ? c.close() : c.enqueue(new Uint8Array(8))),
+      cancel: () => {
+        cancelled = true;
+      },
+    });
+    const pageFetch = async () => new Response(body, { status: 200, headers: { "content-type": "image/png" } });
+    return runInjected(d, { fetch: pageFetch, Blob }).then((result) => {
+      pageResult = result;
+      return [{ result }];
+    });
+  };
+  const tab = env.addTab(sourceTab());
+  env.click(imageClick("https://example.com/big.png"), tab);
+  await waitFor(() => bannerCalls(env, 5).length === 1, "too large notice");
+  assert.deepEqual(pageResult, { ok: false, tooLarge: true });
+  assert.equal(cancelled, true);
+  assert.ok(pulls < 8, `stopped early, after ${pulls} reads`);
+  assert.match(bannerCalls(env, 5)[0].args[0].message, /larger than/);
+});
+
+test("an HTTP error from the in-page fetch is reported, not hidden behind the site-access notice (B11a)", async () => {
+  const env = await loadBackground({ allSites: false, requestResult: false });
+  env.scriptHandler = (d) => (d.func && d.args?.length === 3 ? [{ result: { ok: false, status: 403 } }] : [{}]);
+  const tab = env.addTab(sourceTab());
+  env.click(imageClick("https://example.com/a.png"), tab);
+  await waitFor(() => bannerCalls(env, 5).length === 1, "notice");
+  assert.match(bannerCalls(env, 5)[0].args[0].message, /Couldn't download the file \(403\)/);
+});
+
+test("Firefox private windows: page fetch first, and background fetches carry no cookies or cache (B11b)", async () => {
+  // Same-origin media is fetched by the private page itself, never by the background.
+  {
+    const env = await loadBackground();
+    env.fetchHandler = async () => pngResponse();
+    env.scriptHandler = (d) =>
+      d.func && d.args?.length === 3
+        ? [{ result: { ok: true, blob: new Blob([PNG], { type: "image/png" }), type: "image/png", url: d.args[0] } }]
+        : [{}];
+    const tab = env.addTab(sourceTab({ incognito: true }));
+    env.click(imageClick("https://example.com/a.png"), tab);
+    await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
+    assert.equal(env.calls.fetch.length, 0);
+    assert.deepEqual(await diskRecords(env), []);
+  }
+  // Cross-origin media: the background fetch is anonymous and uncached.
+  {
+    const env = await loadBackground();
+    env.fetchHandler = async () => pngResponse();
+    const tab = env.addTab(sourceTab({ incognito: true }));
+    env.click(imageClick(CDN_PNG), tab);
+    await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
+    assert.equal(env.calls.fetch[0].init.credentials, "omit");
+    assert.equal(env.calls.fetch[0].init.cache, "no-store");
+  }
+  // Normal windows, and Chrome (whose incognito tabs get their own background), are unchanged.
+  for (const [opts, incognito] of [[{}, false], [{ chrome: true }, true]]) {
+    const env = await loadBackground(opts);
+    env.fetchHandler = async () => pngResponse();
+    env.click(imageClick(CDN_PNG), env.addTab(sourceTab({ incognito })));
+    await waitFor(() => env.synthidTabs().length === 1, "synthid tab");
+    assert.equal(env.calls.fetch[0].init.credentials, "include");
+    assert.equal(env.calls.fetch[0].init.cache, "force-cache");
+  }
+});
+
+test("a synthid.com tab closed before its record is written leaves no orphaned file (B16)", async () => {
+  // Closed while tabs.create was still resolving: the tab is gone by the time put() ends.
+  {
+    const env = await loadBackground();
+    env.fetchHandler = async () => pngResponse();
+    env.createDelay = async () => {
+      const tab = env.createdTabs[0];
+      env.tabs.delete(tab.id);
+      env.events.tabsOnRemoved.fire(tab.id, {});
+    };
+    env.click(imageClick(CDN_PNG), env.addTab(sourceTab()));
+    await waitFor(() => env.createdTabs.length === 1, "synthid tab");
+    await waitFor(async () => (await diskRecords(env)).length === 0 && env.calls.fetch.length === 1, "no record");
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(await diskRecords(env), []);
+  }
+  // Closed while put() was in flight.
+  {
+    const env = await loadBackground();
+    env.fetchHandler = async () => pngResponse();
+    const disk = env.context.SynthIDPending;
+    const put = disk.put;
+    let release;
+    const gate = new Promise((r) => (release = r));
+    let putStarted = false;
+    disk.put = async (rec) => {
+      putStarted = true;
+      await gate;
+      return put(rec);
+    };
+    env.click(imageClick(CDN_PNG), env.addTab(sourceTab()));
+    await waitFor(() => putStarted, "put started");
+    env.events.tabsOnRemoved.fire(env.createdTabs[0].id, {}); // tab stays in env.tabs: only the flag can tell
+    release();
+    await waitFor(async () => {
+      await tick();
+      return (await diskRecords(env)).length === 0;
+    }, "record removed");
+    await new Promise((r) => setTimeout(r, 50));
+    assert.deepEqual(await diskRecords(env), []);
+  }
+});
+
+test("synthid:attached updates atomically and never revives an expired record (B18/P2)", async () => {
+  const env = await loadBackground();
+  await seedDisk(env, { tabId: 77, createdAt: Date.now() - 60 * 60 * 1000, name: "x.png", signInSeen: false });
+  assert.deepEqual(
+    await env.send({ type: "synthid:attached", signInRequired: true }, env.synthidSender(77)),
+    { ok: true },
+  );
+  assert.deepEqual(await diskRecords(env), [], "expired record deleted, not updated");
+
+  const disk = env.context.SynthIDPending;
+  await seedDisk(env, { tabId: 78, createdAt: Date.now(), name: "x.png", signInSeen: true, autoAttach: true });
+  const seen = [];
+  const updated = await disk.update(78, (rec) => (seen.push(rec.signInSeen), { autoAttach: false }));
+  assert.deepEqual(seen, [true]);
+  assert.equal(updated.autoAttach, false);
+  assert.equal(updated.signInSeen, true);
+  assert.equal(await disk.update(78, () => null).then((r) => r.autoAttach), false, "null patch leaves it unchanged");
+  await assert.rejects(disk.update(78, () => {
+    throw new Error("boom");
+  }), /boom/);
+  assert.equal((await disk.get(78)).autoAttach, false, "a throwing updater changes nothing");
+  assert.equal(await disk.update(4242, { autoAttach: false }), null);
+});
+
+test("Pending.get's expiry delete can't remove a record written meanwhile (P3)", async () => {
+  const env = await loadBackground();
+  const disk = env.context.SynthIDPending;
+  await seedDisk(env, { tabId: 9, createdAt: Date.now() - 60 * 60 * 1000, name: "old.png" });
+  const [stale] = await Promise.all([disk.get(9), disk.put({ tabId: 9, name: "fresh.png" })]);
+  assert.equal(stale, null);
+  assert.equal((await disk.get(9)).name, "fresh.png");
+});
+
+test("Pending's connection steps aside for a version change elsewhere (P4)", async () => {
+  const env = await loadBackground();
+  const disk = env.context.SynthIDPending;
+  await disk.put({ tabId: 1, name: "a.png" });
+  let blocked = false;
+  const db = await new Promise((resolve, reject) => {
+    const r = env.indexedDB.open("synthid-check", 2);
+    r.onblocked = () => {
+      blocked = true;
+    };
+    r.onsuccess = () => resolve(r.result);
+    r.onerror = () => reject(r.error);
+  });
+  db.close();
+  assert.equal(blocked, false);
 });

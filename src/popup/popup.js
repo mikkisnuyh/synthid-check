@@ -26,14 +26,29 @@ const note = document.getElementById("note");
 // synchronously (a request after an await no longer counts as a user action).
 // Until the check finishes this stays false; requesting an already granted
 // permission resolves silently.
+// Kept in sync when access changes while the popup is open; the token makes
+// sure an older, slower answer can't overwrite a newer one.
 const ALL_SITES = { origins: ["<all_urls>"] };
 let hasSiteAccess = false;
-browser.permissions.contains(ALL_SITES).then(
-  (granted) => {
-    hasSiteAccess = Boolean(granted);
-  },
-  (e) => console.warn("SynthID Check: couldn't check site access", e),
-);
+let accessCheck = 0;
+function refreshSiteAccess() {
+  const token = ++accessCheck;
+  browser.permissions.contains(ALL_SITES).then(
+    (granted) => {
+      if (token === accessCheck) hasSiteAccess = Boolean(granted);
+    },
+    (e) => console.warn("SynthID Check: couldn't check site access", e),
+  );
+}
+refreshSiteAccess();
+browser.permissions.onAdded.addListener(refreshSiteAccess);
+browser.permissions.onRemoved.addListener(refreshSiteAccess);
+
+const errorBox = document.getElementById("error");
+function showPopupError(e) {
+  errorBox.textContent = String(e && e.message ? e.message : e);
+  errorBox.hidden = false;
+}
 
 pickButton.addEventListener("click", async () => {
   // First, before any await. Pick mode starts whatever the answer.
@@ -62,9 +77,11 @@ pickButton.addEventListener("click", async () => {
   pickButton.disabled = false;
 });
 
-document.getElementById("open-site").addEventListener("click", async () => {
-  await browser.tabs.create({ url: "https://synthid.com/" });
-  window.close();
+document.getElementById("open-site").addEventListener("click", () => {
+  browser.tabs.create({ url: "https://synthid.com/" }).then(() => window.close(), (e) => {
+    console.warn("SynthID Check: couldn't open synthid.com", e);
+    showPopupError(e);
+  });
 });
 
 // View switching. The popup always opens on the main view.

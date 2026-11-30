@@ -60,7 +60,7 @@ function clearSession(idb) {
   });
 }
 
-function setup({ termsAccepted = true, termsDialog = false, signInOnAttach = false, siteState = true, faqText = "", keepInput = false, backLink = false } = {}) {
+function setup({ termsAccepted = true, termsDialog = false, signInOnAttach = false, siteState = true, faqText = "", keepInput = false, backLink = false, siteReacts = true, timeouts = {} } = {}) {
   const dom = new JSDOM(`<!doctype html><body><input type="file" hidden></body>`, {
     url: "https://synthid.com/",
     runScripts: "outside-only",
@@ -68,6 +68,12 @@ function setup({ termsAccepted = true, termsDialog = false, signInOnAttach = fal
   });
   const w = dom.window;
   const log = [];
+  // What the site does, changeable during a test.
+  const site = { signInOnAttach, siteReacts };
+
+  // Shortens the script's fallback limits, by their value in ms (e.g. {60000: 300}).
+  const realSetTimeout = w.setTimeout.bind(w);
+  w.setTimeout = (fn, ms, ...args) => realSetTimeout(fn, ms in timeouts ? timeouts[ms] : ms, ...args);
 
   // jsdom has no DataTransfer and no settable input.files.
   w.DataTransfer = class {
@@ -134,7 +140,8 @@ function setup({ termsAccepted = true, termsDialog = false, signInOnAttach = fal
     "change",
     () => {
       log.push("change");
-      if (signInOnAttach) {
+      if (!site.siteReacts) return;
+      if (site.signInOnAttach) {
         const d = w.document.createElement("div");
         d.textContent = "Please sign in before detection.";
         w.document.body.append(d);
@@ -208,6 +215,7 @@ function setup({ termsAccepted = true, termsDialog = false, signInOnAttach = fal
   return {
     w,
     log,
+    site,
     banner,
     seedSession: () => seedSession(w.indexedDB),
     clearSession: () => clearSession(w.indexedDB),
@@ -219,6 +227,7 @@ function setup({ termsAccepted = true, termsDialog = false, signInOnAttach = fal
         error: "error Something went wrong! Please wait and try again later",
         quota: "You will start having image quota again in 3 hours",
         quotaExceeded: "Quota Exceeded The quota for images similar to this one has been exceeded Please wait for 2 hours and try again",
+        quotaExceededMultiline: "Quota Exceeded\nThe quota for images\nsimilar to this one has been\nexceeded\nPlease wait for 2 hours and try again",
         unsure: "Unsure We are unsure if the image has been made with AI from a SynthID partner.",
         lowQuality: "Low quality Please select a higher quality file",
       }[kind];
@@ -497,5 +506,93 @@ test("Try again when the site fails again: the new error is reported after the s
   await until(() => env.banner() && /File attached/.test(env.banner().text), "retry is detecting");
   env.showOutcome("error");
   await until(() => env.banner() && /Unexpected error/.test(env.banner().text), "new error banner");
+  env.close();
+});
+
+// ---------------------------------------------------------------------------
+// Attempts: a later attempt owns the banner; the site not reacting is not a success.
+
+const button = (env, label) => [...env.w.__bannerRoot.querySelectorAll(".actions button")].find((b) => b.textContent === label);
+
+test("a multi-line Quota Exceeded card gets the neutral error banner", async () => {
+  const env = await attachedSignedIn();
+  env.showOutcome("quotaExceededMultiline");
+  await until(() => env.banner() && /Unexpected error/.test(env.banner().text), "error banner");
+  env.close();
+});
+
+test("the site never reacting to the file: a warning with Attach again, not File attached", async () => {
+  const env = setup({ siteReacts: false, timeouts: { 180000: 300 } });
+  await env.seedSession();
+  env.showAvatar();
+  env.start();
+  await until(() => env.log.includes("change"), "attach");
+  await until(() => env.banner() && /hasn't reacted/.test(env.banner().text), "no-reaction banner");
+  assert.doesNotMatch(env.banner().text, /File attached/);
+  assert.ok(env.banner().buttons.includes("Attach again"));
+  await sleep(4500);
+  assert.ok(env.banner() && /hasn't reacted/.test(env.banner().text), "the warning stays");
+  assert.ok(!env.log.includes("synthid:clear"), "the pending file is kept");
+  env.close();
+});
+
+test("signed out, the site never showing its sign-in prompt: no success either", async () => {
+  const env = setup({ siteReacts: false, timeouts: { 15000: 300 } });
+  env.start();
+  await until(() => env.log.includes("change"), "attach");
+  await until(() => env.banner() && /hasn't reacted/.test(env.banner().text), "no-reaction banner");
+  env.close();
+});
+
+test("an upload field the site removed before attaching isn't used", async () => {
+  const env = setup();
+  await env.seedSession();
+  env.start();
+  await until(() => env.banner() && /sign you in/.test(env.banner().text), "waiting-for-sign-in banner");
+  // The site drops its upload field while restoring the session; the script found it earlier.
+  const input = env.w.document.querySelector("input[type=file]");
+  let filesSet = false;
+  Object.defineProperty(input, "files", {
+    get: () => input._files,
+    set: (v) => {
+      filesSet = true;
+      input._files = v;
+    },
+  });
+  input.remove();
+  env.showAvatar();
+  // jsdom can't paste either, so with no field left the attach fails visibly.
+  await until(() => env.banner() && /Couldn't attach the file/.test(env.banner().text), "failure banner");
+  assert.equal(filesSet, false, "the detached field was not given the file");
+  env.close();
+});
+
+test("Try again when the site doesn't go back to the upload page: no attach on the old error page", async () => {
+  const env = await attachedSignedIn({ keepInput: true, timeouts: { 60000: 300 } });
+  env.showOutcome("error");
+  await until(() => env.banner() && /Unexpected error/.test(env.banner().text), "error banner");
+  env.w.history.back = () => {}; // the site ignores the navigation
+  button(env, "Try again").click();
+  await until(() => env.banner() && /Couldn't go back to the upload page/.test(env.banner().text), "go-back failure banner");
+  await sleep(300);
+  assert.equal(env.log.filter((e) => e === "change").length, 1, "not attached again");
+  assert.ok(env.banner().buttons.includes("Attach file"));
+  env.close();
+});
+
+test("an older attempt's sign-in watcher can't overwrite a newer attempt's banner", async () => {
+  const env = setup({ signInOnAttach: true });
+  env.start();
+  await until(() => env.banner() && /Sign in required/.test(env.banner().text), "sign-in banner");
+  // The site now takes the file without asking; the old prompt is gone.
+  env.site.signInOnAttach = false;
+  for (const d of env.w.document.querySelectorAll("div")) if (/Please sign in/.test(d.textContent)) d.remove();
+  button(env, "Retry").click();
+  await until(() => env.banner() && /File attached/.test(env.banner().text), "success for the retry");
+  // The first attempt's watcher would now report the sign-in.
+  env.showAvatar();
+  await sleep(700);
+  assert.ok(!(env.banner() && /Signed in/.test(env.banner().text)), "old watcher stayed quiet");
+  assert.ok(env.banner() && /File attached/.test(env.banner().text));
   env.close();
 });

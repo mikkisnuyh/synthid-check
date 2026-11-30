@@ -8,7 +8,12 @@
     "mp4", "mov", "webm",
   ];
 
-  const MIME_TO_EXTENSION = {
+  // Lookup tables have no prototype, and lookups only read own keys, so
+  // "constructor" or "__proto__" never resolves to an inherited value.
+  const table = (entries) => Object.freeze(Object.assign(Object.create(null), entries));
+  const lookup = (map, key) => (Object.hasOwn(map, key) ? map[key] : "");
+
+  const MIME_TO_EXTENSION = table({
     "image/jpeg": "jpg",
     "image/png": "png",
     "image/apng": "png",
@@ -45,27 +50,44 @@
     "video/quicktime": "mov",
     "video/webm": "webm",
     "audio/webm": "webm",
-  };
+  });
 
-  const MIME_ALIASES = {
+  const MIME_ALIASES = table({
     "image/jpg": "image/jpeg",
     "image/pjpeg": "image/jpeg",
-  };
+    "image/x-png": "image/png",
+    "image/x-tiff": "image/tiff",
+    "audio/x-mpeg": "audio/mpeg",
+    "audio/x-mp3": "audio/mpeg",
+  });
 
-  const EXTENSION_TO_MIME = {
+  const EXTENSION_TO_MIME = table({
     jpg: "image/jpeg", jpeg: "image/jpeg", png: "image/png", bmp: "image/bmp",
     webp: "image/webp", avif: "image/avif", heic: "image/heic", heif: "image/heif",
     tiff: "image/tiff", tif: "image/tiff", gif: "image/gif",
     wav: "audio/wav", mp3: "audio/mpeg", ogg: "audio/ogg", flac: "audio/flac",
     aac: "audio/aac", m4a: "audio/mp4",
     mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm",
-  };
+  });
 
   // Extensions that name the same format, so "photo.jpeg" keeps its spelling.
-  const SAME_FORMAT = { jpeg: "jpg", tif: "tiff", heif: "heic" };
+  const SAME_FORMAT = table({ jpeg: "jpg", tif: "tiff", heif: "heic" });
 
-  // Responses with these types are never media, whatever the URL says (e.g. a login page).
-  const NON_MEDIA_MIME = /^(text\/|application\/(json|xml|xhtml\+xml|javascript|ecmascript)$)/;
+  // Types that say nothing about the content, so the file name may decide.
+  // Any other unknown type (text/html login pages, image/svg+xml, application/pdf, ...)
+  // is a real claim about the bytes and is never overridden by the URL's extension.
+  const GENERIC_MIME = new Set([
+    "",
+    "application/octet-stream",
+    "binary/octet-stream",
+    "application/x-octet-stream",
+    "application/binary",
+    "application/unknown",
+    "application/x-unknown",
+    "application/download",
+    "application/x-download",
+    "application/force-download",
+  ]);
 
   const DEFAULT_BASE_NAME = "synthid-check";
   const MAX_NAME_LENGTH = 100;
@@ -74,15 +96,15 @@
   function normalizeMime(mime) {
     if (typeof mime !== "string") return "";
     const bare = mime.split(";")[0].trim().toLowerCase();
-    return MIME_ALIASES[bare] || bare;
+    return lookup(MIME_ALIASES, bare) || bare;
   }
 
   function extensionForMime(mime) {
-    return MIME_TO_EXTENSION[normalizeMime(mime)] || "";
+    return lookup(MIME_TO_EXTENSION, normalizeMime(mime));
   }
 
   function mimeForExtension(ext) {
-    return EXTENSION_TO_MIME[String(ext || "").toLowerCase()] || "";
+    return lookup(EXTENSION_TO_MIME, String(ext || "").toLowerCase());
   }
 
   function isAcceptedExtension(ext) {
@@ -90,7 +112,7 @@
   }
 
   function canonicalExtension(ext) {
-    return SAME_FORMAT[ext] || ext;
+    return lookup(SAME_FORMAT, ext) || ext;
   }
 
   function dataUrlMime(url) {
@@ -134,8 +156,8 @@
 
   function isAcceptedType(mime, fileName) {
     const type = normalizeMime(mime);
-    if (MIME_TO_EXTENSION[type]) return true;
-    if (NON_MEDIA_MIME.test(type)) return false;
+    if (lookup(MIME_TO_EXTENSION, type)) return true;
+    if (!GENERIC_MIME.has(type)) return false;
     const ext = splitName(String(fileName || "").split(/[\\/]/).pop()).ext;
     return isAcceptedExtension(ext);
   }
@@ -143,8 +165,18 @@
   function sanitizeBase(base) {
     return base
       .replace(/[\\/:*?"<>|\u0000-\u001f\u007f]+/g, "_")
+      .replace(LONE_SURROGATE, "\ufffd")
       .replace(/\s+/g, " ")
       .replace(/^[\s._]+|[\s.]+$/g, "");
+  }
+
+  const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/g;
+
+  // First `max` UTF-16 units of `str`, without splitting a surrogate pair.
+  function truncateUnits(str, max) {
+    if (str.length <= max) return str;
+    const high = max > 0 && /[\ud800-\udbff]/.test(str[max - 1]);
+    return str.slice(0, high ? max - 1 : max);
   }
 
   function fileNameFor(url, mime) {
@@ -162,35 +194,71 @@
 
     const suffix = ext ? "." + ext : "";
     let base = sanitizeBase(parts.base) || DEFAULT_BASE_NAME;
-    base = base.slice(0, MAX_NAME_LENGTH - suffix.length).replace(/[\s.]+$/, "") || DEFAULT_BASE_NAME;
+    base = truncateUnits(base, MAX_NAME_LENGTH - suffix.length).replace(/[\s.]+$/, "") || DEFAULT_BASE_NAME;
     return base + suffix;
   }
 
   function percentDecodeToBytes(str) {
     const bytes = [];
     const encoder = new TextEncoder();
-    for (let i = 0; i < str.length; i++) {
-      const ch = str[i];
-      if (ch === "%" && /^[0-9a-fA-F]{2}$/.test(str.substr(i + 1, 2))) {
-        bytes.push(parseInt(str.substr(i + 1, 2), 16));
-        i += 2;
-      } else {
-        for (const b of encoder.encode(ch)) bytes.push(b);
+    // Walk by code point: encoding the halves of a surrogate pair separately
+    // would turn one astral character into two U+FFFD replacement characters.
+    for (let i = 0; i < str.length; ) {
+      const hex = str.slice(i + 1, i + 3);
+      if (str[i] === "%" && /^[0-9a-fA-F]{2}$/.test(hex)) {
+        bytes.push(parseInt(hex, 16));
+        i += 3;
+        continue;
       }
+      const ch = String.fromCodePoint(str.codePointAt(i));
+      for (const b of encoder.encode(ch)) bytes.push(b);
+      i += ch.length;
     }
     return new Uint8Array(bytes);
   }
 
-  function dataUrlToBlob(dataUrl) {
+  function parseDataUrl(dataUrl) {
     if (typeof dataUrl !== "string" || !/^data:/i.test(dataUrl)) {
       throw new Error("Not a data: URL");
     }
+    // As in fetch's data: URL processor, the fragment is not part of the body.
+    const hash = dataUrl.indexOf("#");
+    const end = hash < 0 ? dataUrl.length : hash;
     const comma = dataUrl.indexOf(",");
-    if (comma < 0) throw new Error("Malformed data: URL");
+    if (comma < 0 || comma > end) throw new Error("Malformed data: URL");
     const params = dataUrl.slice(5, comma).split(";").map((p) => p.trim());
     const isBase64 = params.length > 1 && params[params.length - 1].toLowerCase() === "base64";
     const type = normalizeMime(params[0]) || "text/plain";
-    const payload = dataUrl.slice(comma + 1);
+    return { type, isBase64, start: comma + 1, end };
+  }
+
+  const isHexAt = (s, i) => /^[0-9a-fA-F]{2}$/.test(s.slice(i, i + 2));
+  const BASE64_CHAR = /[A-Za-z0-9+/]/;
+
+  // Size of the body dataUrlToBlob would produce, counted without decoding (or
+  // allocating) anything, so an oversized data: URL can be refused up front.
+  // Throws like dataUrlToBlob on a non-data: URL; malformed base64 is counted
+  // as if valid (dataUrlToBlob still rejects it).
+  function dataUrlByteLength(dataUrl) {
+    const { isBase64, start, end } = parseDataUrl(dataUrl);
+    let n = 0;
+    for (let i = start; i < end; ) {
+      if (dataUrl[i] === "%" && isHexAt(dataUrl, i + 1)) {
+        n += isBase64 ? +BASE64_CHAR.test(String.fromCharCode(parseInt(dataUrl.slice(i + 1, i + 3), 16))) : 1;
+        i += 3;
+        continue;
+      }
+      const cp = dataUrl.codePointAt(i);
+      if (isBase64) n += +BASE64_CHAR.test(dataUrl[i]);
+      else n += cp < 0x80 ? 1 : cp < 0x800 ? 2 : cp < 0x10000 ? 3 : 4;
+      i += cp > 0xffff ? 2 : 1;
+    }
+    return isBase64 ? Math.floor((n * 3) / 4) : n;
+  }
+
+  function dataUrlToBlob(dataUrl) {
+    const { type, isBase64, start, end } = parseDataUrl(dataUrl);
+    const payload = dataUrl.slice(start, end);
 
     let bytes;
     if (isBase64) {
@@ -216,6 +284,8 @@
       return null;
     }
     if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    // Match patterns can't express IPv6 literals ("[::1]"); requesting one throws.
+    if (u.hostname.startsWith("[")) return null;
     // Match patterns can't carry a port; they match all ports.
     return `${u.protocol}//${u.hostname}/*`;
   }
@@ -231,6 +301,7 @@
     extensionFromUrl,
     isAcceptedType,
     fileNameFor,
+    dataUrlByteLength,
     dataUrlToBlob,
     originPattern,
   };

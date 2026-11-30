@@ -1,12 +1,24 @@
 /* Shadow-DOM banner shared by the synthid.com content script and on-demand notices. */
 (function () {
   "use strict";
-  // Type check: a page element named "SynthIDBanner" (window named property) is not a banner.
-  if (typeof globalThis.SynthIDBanner?.show === "function") return;
+  // Only our own plain object counts: a page element named "SynthIDBanner" (window named
+  // property; <embed>/<object> can even be callable) is not a banner, and instanceof fails across realms.
+  const existing = globalThis.SynthIDBanner;
+  if (
+    Object.prototype.toString.call(existing) === "[object Object]" &&
+    typeof existing.show === "function" &&
+    typeof existing.hide === "function" &&
+    typeof existing.onAction === "function"
+  ) {
+    return;
+  }
+
+  // Namespaced, so the elements are HTML (with .style, .hidden) in XML and SVG documents too.
+  const HTML_NS = "http://www.w3.org/1999/xhtml";
 
   const STATES = ["info", "working", "warn", "error", "success"];
   const CSS = `
-    :host { all: initial; }
+    :host { all: initial !important; display: block !important; }
     .box {
       --bg: #ffffff; --fg: #1b1b1f; --muted: #55565c; --border: #d5d7de;
       --btn-bg: #eef0f4; --btn-fg: #1b1b1f; --accent: #1a73e8; --accent-fg: #ffffff;
@@ -69,9 +81,16 @@
 
   let host = null;
   let els = null;
-  let handler = null;
+  // Who showed the current content: null for the synthid.com script, "notice" for the background's
+  // notices. Each owner has its own handler, so one never hides or acts for the other.
+  let owner = null;
+  const handlers = new Map();
 
-  function fire(id) {
+  const ownerKey = (o) => (typeof o === "string" ? o : null);
+  const el = (tag) => document.createElementNS(HTML_NS, tag);
+
+  function fire(o, id) {
+    const handler = handlers.get(o);
     if (typeof handler !== "function") return;
     try {
       handler(id);
@@ -82,45 +101,50 @@
 
   function ensure() {
     if (host && host.isConnected && els) return els;
-    host = document.createElement("synthid-check-banner");
+    const parent = document.documentElement || document.body;
+    if (!parent) return null;
+    host = el("synthid-check-banner");
     const root = host.attachShadow({ mode: "closed" });
 
-    const style = document.createElement("style");
+    const style = el("style");
     style.textContent = CSS;
 
-    const box = document.createElement("div");
+    const box = el("div");
     box.className = "box";
     box.setAttribute("role", "status");
     box.setAttribute("aria-live", "polite");
     box.setAttribute("data-state", "info");
 
-    const close = document.createElement("button");
+    const close = el("button");
     close.type = "button";
     close.className = "close";
     close.setAttribute("aria-label", "Dismiss");
     close.title = "Dismiss";
     close.textContent = "×";
     close.addEventListener("click", () => {
+      const o = owner;
       hide();
-      fire("dismiss");
+      fire(o, "dismiss");
     });
 
-    const title = document.createElement("p");
+    const title = el("p");
     title.className = "title";
-    const spin = document.createElement("span");
+    const spin = el("span");
     spin.className = "spin";
     spin.setAttribute("aria-hidden", "true");
-    const titleText = document.createElement("span");
+    const titleText = el("span");
     title.append(spin, titleText);
 
-    const msg = document.createElement("p");
+    const msg = el("p");
     msg.className = "msg";
-    const actions = document.createElement("div");
+    const actions = el("div");
     actions.className = "actions";
 
     box.append(close, title, msg, actions);
     root.append(style, box);
-    (document.documentElement || document.body).appendChild(host);
+    // An <svg> root (an image opened on its own) takes the host as is: the custom element name is
+    // in the HTML namespace, so attachShadow works there.
+    parent.appendChild(host);
     els = { box, title, titleText, msg, actions };
     return els;
   }
@@ -128,6 +152,9 @@
   function show(opts) {
     const o = opts || {};
     const e = ensure();
+    if (!e) return;
+    const shownOwner = ownerKey(o.owner);
+    owner = shownOwner;
     const state = STATES.includes(o.state) ? o.state : "info";
     e.box.setAttribute("data-state", state);
     e.titleText.textContent = o.title ? String(o.title) : "";
@@ -136,22 +163,25 @@
     e.actions.textContent = "";
     for (const a of Array.isArray(o.actions) ? o.actions : []) {
       if (!a || !a.id) continue;
-      const b = document.createElement("button");
+      const b = el("button");
       b.type = "button";
       b.textContent = String(a.label || a.id);
       if (a.primary) b.className = "primary";
-      b.addEventListener("click", () => fire(String(a.id)));
+      b.addEventListener("click", () => fire(shownOwner, String(a.id)));
       e.actions.appendChild(b);
     }
     e.box.hidden = false;
   }
 
-  function hide() {
+  // hide() hides whatever shows; hide(owner) only that owner's content.
+  function hide(o) {
+    if (o !== undefined && ownerKey(o) !== owner) return;
     if (els) els.box.hidden = true;
   }
 
-  function onAction(fn) {
-    handler = typeof fn === "function" ? fn : null;
+  function onAction(fn, o = null) {
+    if (typeof fn === "function") handlers.set(ownerKey(o), fn);
+    else handlers.delete(ownerKey(o));
   }
 
   globalThis.SynthIDBanner = { show, hide, onAction };

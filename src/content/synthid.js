@@ -25,6 +25,17 @@
   let busy = false;
   let dismissed = false;
   let hideTimer = null;
+  // Bumped by every attempt (run, Try again). Watchers left running by an older attempt check it,
+  // so they can't overwrite the banner or act for a newer one.
+  let attempt = 0;
+  // Cancels for the waits in progress (waitFor, waitForAsync): a new attempt ends the old ones.
+  const waits = new Set();
+
+  function newAttempt() {
+    attempt++;
+    for (const cancel of [...waits]) cancel();
+    return attempt;
+  }
 
   function show(o) {
     if (dismissed) return;
@@ -121,7 +132,8 @@
   // so collapsed FAQ answers on the home page don't count.
   function pageOutcome() {
     const t = document.body ? document.body.innerText || document.body.textContent || "" : "";
-    if (/something went wrong|quota again in|quota for .* has been exceeded/i.test(t)) return "error";
+    // The site's cards span several lines of text.
+    if (/something\s+went\s+wrong|quota\s+again\s+in|quota\s+for\s[\s\S]{0,300}?has\s+been\s+exceeded/i.test(t)) return "error";
     if (!/-detection\b/.test(location.pathname)) return null;
     if (/Analysis Results|SynthID was (not )?detected|Unable to determine|We are unsure if|select a higher quality file/i.test(t)) {
       return "result";
@@ -145,11 +157,14 @@
       const finish = (v) => {
         if (done) return;
         done = true;
+        waits.delete(cancel);
         if (mo) mo.disconnect();
         clearTimeout(timer);
         clearInterval(poll);
         resolve(v);
       };
+      const cancel = () => finish(null);
+      waits.add(cancel);
       const test = () => {
         if (dismissed) return finish(null);
         let v = null;
@@ -178,11 +193,13 @@
       const finish = (v) => {
         if (done) return;
         done = true;
+        waits.delete(cancel);
         mo.disconnect();
         clearTimeout(timer);
         clearInterval(poll);
         resolve(v);
       };
+      const cancel = () => finish(null);
       const test = async () => {
         if (done) return;
         if (dismissed) return finish(null);
@@ -207,6 +224,7 @@
       mo.observe(document, { childList: true, subtree: true, attributes: true });
       const poll = setInterval(test, 1000);
       const timer = setTimeout(() => finish(null), timeoutMs);
+      waits.add(cancel);
       test();
     });
   }
@@ -278,8 +296,10 @@
   function attach(input) {
     if (dismissed) throw new Error("dismissed");
     if (termsShown()) throw new Error("terms dialog is showing");
+    // The site re-renders its upload field: a detached one would take the file and do nothing.
+    if (input && !input.isConnected) input = fileInput();
     const steps = [];
-    if (input) {
+    if (input && input.isConnected) {
       steps.push(["input", () => assignToInput(input)]);
       if (xrayAvailable()) steps.push(["input-xray", () => assignToInputXray(input)]);
     }
@@ -369,7 +389,7 @@
     return r === "in";
   }
 
-  function showSignIn() {
+  function showSignIn(my) {
     show({
       state: "warn",
       title: "Sign in required",
@@ -378,7 +398,7 @@
     });
     // Tell the user as soon as the sign-in has gone through.
     waitFor(avatarSignedIn, TERMS_WAIT_MS).then((ok) => {
-      if (ok && !dismissed && !busy) {
+      if (ok && !dismissed && !busy && my === attempt) {
         show({
           state: "info",
           title: "Signed in",
@@ -389,11 +409,12 @@
     });
   }
 
-  function showSuccess() {
+  function showSuccess(my) {
     show({ state: "success", title: "File attached", message: "The result appears on the page." });
     hideTimer = setTimeout(() => {
+      if (my !== attempt) return;
       try {
-        Banner.hide();
+        Banner.hide(null);
       } catch (e) {
         // ignore
       }
@@ -411,11 +432,21 @@
     });
   }
 
+  // The site didn't react to the file in time: it may not have taken it, so no success.
+  function showNoReaction() {
+    show({
+      state: "warn",
+      title: "SynthID Check",
+      message: "synthid.com hasn't reacted to your file. If nothing happens on the page, press Attach again.",
+      actions: actionsAfter([{ id: "attach", label: "Attach again" }]),
+    });
+  }
+
   // After attaching: follow what the site does with the file, by watching the page.
   // `before` is what the page showed just before attaching (e.g. the error card from the last
   // attempt). It doesn't count until the page has moved on from it, otherwise a retry would
   // report the old error before the site has even reacted.
-  async function watchOutcome(signedIn, before) {
+  async function watchOutcome(signedIn, before, my) {
     let movedOn = before === null;
     const step = () => {
       if (signInShown()) return "signin";
@@ -427,11 +458,12 @@
       return o;
     };
     const first = await waitFor(step, signedIn ? OUTCOME_MAX_MS : SIGN_IN_PROMPT_MAX_MS);
-    if (dismissed) return;
+    if (dismissed || my !== attempt) return;
     send({ type: "synthid:attached", signInRequired: first === "signin" }).catch(() => {});
-    if (first === "signin") return showSignIn();
+    if (first === "signin") return showSignIn(my);
     if (first === "error") return showSiteError();
-    showSuccess();
+    if (!first) return showNoReaction();
+    showSuccess(my);
     if (first !== "detecting") return;
     // Still analysing: an error can come after the success banner. Not awaited, so the
     // banner's buttons stay usable meanwhile.
@@ -439,35 +471,37 @@
       const o = step();
       return o === "detecting" ? null : o;
     }, OUTCOME_MAX_MS).then((final) => {
-      if (dismissed) return;
+      if (dismissed || my !== attempt) return;
       if (final === "error") showSiteError();
-      else if (final === "signin") showSignIn();
+      else if (final === "signin") showSignIn(my);
     });
   }
 
   async function run() {
     if (busy || !file || dismissed) return;
     busy = true;
+    const my = newAttempt();
     try {
       show({ state: "working", title: "SynthID Check", message: "Attaching your file…" });
       const input = await waitFor(fileInput, FILE_INPUT_MAX_MS);
-      if (dismissed) return;
+      if (dismissed || my !== attempt) return;
       if (!input) throw new Error("file input not found");
 
       if (!(await termsReady())) return;
       const signedIn = await signInRestored();
-      if (dismissed) return;
+      if (dismissed || my !== attempt) return;
       // The Terms dialog may have come back while waiting for the sign-in (e.g. a reload).
       if (!(await termsReady())) return;
+      if (my !== attempt) return;
       show({ state: "working", title: "SynthID Check", message: "Attaching your file…" });
 
       const before = pageOutcome();
       const method = attach(fileInput() || input);
       console.debug("SynthID Check: attached via", method);
 
-      await watchOutcome(signedIn, before);
+      await watchOutcome(signedIn, before, my);
     } catch (e) {
-      if (dismissed) return;
+      if (dismissed || my !== attempt) return;
       console.warn("SynthID Check: attach failed", e);
       showFailure();
     } finally {
@@ -518,6 +552,7 @@
   // gone, then attach again. Only ever runs from a click on Try again.
   async function tryAgain() {
     if (busy) return;
+    const my = newAttempt();
     if (/-detection\b/.test(location.pathname)) {
       show({ state: "working", title: "SynthID Check", message: "Going back to the upload page…" });
       // The site's own "Back" link, else the browser's back.
@@ -526,11 +561,21 @@
       );
       if (back) back.click();
       else history.back();
-      await waitFor(
+      const ready = await waitFor(
         () => !/-detection\b/.test(location.pathname) && pageOutcome() !== "error" && fileInput(),
         FILE_INPUT_MAX_MS,
       );
-      if (dismissed) return;
+      if (dismissed || my !== attempt) return;
+      if (!ready) {
+        // Attaching here would hand the file to the old error page.
+        show({
+          state: "warn",
+          title: "SynthID Check",
+          message: "Couldn't go back to the upload page. Open it on synthid.com, then press Attach file.",
+          actions: actionsAfter([{ id: "attach", label: "Attach file", primary: true }]),
+        });
+        return;
+      }
     }
     run();
   }

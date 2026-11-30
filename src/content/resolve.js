@@ -1,6 +1,26 @@
 (function () {
-  if (typeof globalThis.SynthIDResolve?.fromElement === "function") {
-    if (typeof module !== "undefined") module.exports = globalThis.SynthIDResolve;
+  const isPlainObject = (v) => Object.prototype.toString.call(v) === "[object Object]";
+
+  // For the Node tests (CommonJS). In a page, "module" can be a named property (an element with
+  // id="module"): only a real module object is written to, and nothing here may throw.
+  function exportForNode(api) {
+    try {
+      if (typeof module === "undefined") return;
+      const m = module;
+      if (isPlainObject(m) && isPlainObject(m.exports)) m.exports = api;
+    } catch (e) {}
+  }
+
+  // Only our own plain object counts: a page element named "SynthIDResolve" (window named
+  // property) is not ours, and instanceof fails across realms.
+  const existing = globalThis.SynthIDResolve;
+  if (
+    isPlainObject(existing) &&
+    typeof existing.fromElement === "function" &&
+    typeof existing.fromPoint === "function" &&
+    typeof existing.readBlobUrl === "function"
+  ) {
+    exportForNode(existing);
     return;
   }
 
@@ -28,10 +48,12 @@
     }
   }
 
+  // The first candidate's URL, as the HTML srcset parser reads it: commas inside a URL (query
+  // strings, data: URLs) don't split it; only a URL's trailing commas end the candidate.
   function firstSrcsetUrl(srcset) {
-    if (!srcset) return "";
-    const first = String(srcset).trim().split(/\s*,\s+|,\s*(?=\S+\s+\d)/)[0] || "";
-    return first.trim().split(/\s+/)[0] || "";
+    const s = String(srcset || "");
+    const m = /^[\t\n\f\r ,]*([^\t\n\f\r ]+)/.exec(s);
+    return m ? m[1].replace(/,+$/, "") : "";
   }
 
   function build(el, kind, rawUrl, extra) {
@@ -143,14 +165,39 @@
     return first ? backgroundFrom(first) : null;
   }
 
+  // The elements under a point, topmost first. A page's web components (open shadow roots) list
+  // only their host; their own elements are added just before it.
   function stackAt(x, y) {
     const doc = globalThis.document;
     if (!doc || typeof doc.elementsFromPoint !== "function") return [];
-    try {
-      return doc.elementsFromPoint(x, y) || [];
-    } catch (e) {
-      return [];
+    const out = [];
+    const seen = new Set();
+    function collect(scope, depth) {
+      let list;
+      try {
+        list = scope.elementsFromPoint(x, y) || [];
+      } catch (e) {
+        return;
+      }
+      for (const el of list) {
+        if (!el || seen.has(el)) continue;
+        try {
+          // A shadow root also lists its host and the host's ancestors: those belong to the outer scope.
+          if (scope !== doc && el.getRootNode() !== scope) continue;
+        } catch (e) {
+          continue;
+        }
+        seen.add(el);
+        let shadow = null;
+        try {
+          shadow = el.shadowRoot;
+        } catch (e) {}
+        if (shadow && depth < 32 && typeof shadow.elementsFromPoint === "function") collect(shadow, depth + 1);
+        out.push(el);
+      }
     }
+    collect(doc, 0);
+    return out;
   }
 
   function fromElement(el) {
@@ -159,11 +206,14 @@
     if (direct) return direct;
     let stack = [];
     try {
+      const doc = globalThis.document;
+      // Not for the page itself (empty space was clicked): hit-testing its box would pick
+      // whatever media is at the viewport's center.
+      const pageRoot = el === doc.documentElement || el === doc.body;
       const r = el.getBoundingClientRect();
-      if (r && (r.width > 0 || r.height > 0)) {
+      if (!pageRoot && r && (r.width > 0 || r.height > 0)) {
         // Hit-test the visible part of the box: a big overlay's center can be off-screen.
         const win = globalThis.window || globalThis;
-        const doc = globalThis.document;
         const vw = Number.isFinite(win.innerWidth) ? win.innerWidth : doc.documentElement.clientWidth;
         const vh = Number.isFinite(win.innerHeight) ? win.innerHeight : doc.documentElement.clientHeight;
         const left = Math.max(r.left, 0);
@@ -248,5 +298,5 @@
 
   const api = { fromElement, fromPoint, readBlobUrl };
   globalThis.SynthIDResolve = api;
-  if (typeof module !== "undefined") module.exports = api;
+  exportForNode(api);
 })();

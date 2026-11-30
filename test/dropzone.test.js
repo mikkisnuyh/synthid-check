@@ -49,7 +49,7 @@ function setup(html = "", { width = 1024, height = 768, load = true, storage = m
   });
   const w = dom.window;
   messages = [];
-  w.browser = { runtime: { sendMessage: (m) => (messages.push(m), Promise.resolve()) }, storage };
+  w.browser = { runtime: { id: "synthid-check@test", sendMessage: (m) => (messages.push(m), Promise.resolve()) }, storage };
   Object.defineProperty(w, "innerWidth", { value: width, configurable: true });
   Object.defineProperty(w, "innerHeight", { value: height, configurable: true });
   w.eval(RESOLVE_SRC);
@@ -290,6 +290,43 @@ test("a rejected sendMessage promise is swallowed", async () => {
   assert.equal(hostEl(w), null);
 });
 
+test("a sendMessage that throws synchronously (extension context invalidated) still removes the zone", async () => {
+  const w = setup(IMG);
+  await startImageDrag(w);
+  arm(w);
+  w.browser.runtime.sendMessage = () => {
+    throw new Error("Extension context invalidated.");
+  };
+  const errors = [];
+  w.addEventListener("error", (e) => errors.push(e.error));
+  const drop = fire(w, hostEl(w), "drop");
+  assert.equal(drop.defaultPrevented, true);
+  assert.equal(hostEl(w), null);
+  assert.deepEqual(errors, []);
+  // Nothing left half-done: a later drag still works.
+  w.browser.runtime.sendMessage = (m) => (messages.push(m), Promise.resolve());
+  await startImageDrag(w);
+  assert.ok(hostEl(w));
+});
+
+test("after the extension context is invalidated, a drag shows nothing and the listeners are removed", async () => {
+  const w = setup(IMG);
+  // Chrome after an extension reload: runtime.id is gone and runtime calls throw.
+  delete w.browser.runtime.id;
+  w.browser.runtime.sendMessage = () => {
+    throw new Error("Extension context invalidated.");
+  };
+  const errors = [];
+  w.addEventListener("error", (e) => errors.push(e.error));
+  await startImageDrag(w);
+  assert.equal(hostEl(w), null);
+  // Even with the context back (it never comes back in practice), the listeners are gone.
+  w.browser.runtime.id = "synthid-check@test";
+  await startImageDrag(w);
+  assert.equal(hostEl(w), null);
+  assert.deepEqual(errors, []);
+});
+
 test("dropping elsewhere hides the zone without sending", async () => {
   const w = setup(IMG + "<div id='other'></div>");
   await startImageDrag(w);
@@ -494,7 +531,7 @@ function setupFrame({ rect, intersecting = true, noObserver = false }) {
   const w = iframe.contentWindow;
   assert.notEqual(w, w.top, "the iframe window is a subframe");
   messages = [];
-  w.browser = { runtime: { sendMessage: (m) => (messages.push(m), Promise.resolve()) } };
+  w.browser = { runtime: { id: "synthid-check@test", sendMessage: (m) => (messages.push(m), Promise.resolve()) } };
   Object.defineProperty(w, "innerWidth", { value: 1000, configurable: true });
   Object.defineProperty(w, "innerHeight", { value: 800, configurable: true });
   const probesSeen = [];

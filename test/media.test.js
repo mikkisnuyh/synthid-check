@@ -150,3 +150,93 @@ test("mimeForExtension and extensionForMime", () => {
   assert.equal(Media.extensionForMime("image/pjpeg"), "jpg");
   assert.equal(Media.extensionForMime("text/html"), "");
 });
+
+// ---------------------------------------------------------------------------
+// Invariant regressions
+
+test("lookups never resolve inherited Object.prototype keys (M2)", () => {
+  for (const key of ["constructor", "__proto__", "toString", "hasOwnProperty", "valueOf"]) {
+    assert.equal(Media.extensionForMime(key), "", key);
+    assert.equal(Media.mimeForExtension(key), "", key);
+    assert.equal(Media.normalizeMime(key), key.toLowerCase(), key);
+    assert.equal(Media.isAcceptedType(key, ""), false, key);
+    assert.equal(Media.fileNameFor("https://x.example/a", key), "a", key);
+  }
+  assert.equal(Object.getPrototypeOf(Media.MIME_TO_EXTENSION), null);
+  assert.ok(Object.isFrozen(Media.MIME_TO_EXTENSION));
+});
+
+test("fileNameFor never splits a surrogate pair when truncating (M3b)", () => {
+  // 95 ASCII chars, then astral characters straddling the 96-unit cut (100 - ".png").
+  const base = "a".repeat(95) + "😀".repeat(5);
+  const name = Media.fileNameFor(`https://x.example/${encodeURIComponent(base)}.png`, "image/png");
+  assert.ok(name.length <= 100, String(name.length));
+  assert.ok(name.endsWith(".png"));
+  assert.equal(name, "a".repeat(95) + ".png");
+  assert.equal(name, name.toWellFormed());
+  // A lone surrogate left raw in the URL never reaches the name either.
+  const lone = Media.fileNameFor("https://x.example/a%ED%A0%80b.png".replace("%ED%A0%80", "\ud800"), "image/png");
+  assert.equal(lone, lone.toWellFormed());
+});
+
+test("only generic types fall back to the file name (M4)", () => {
+  // A real, non-media type is a claim about the bytes; the URL can't relabel it.
+  for (const [mime, name] of [
+    ["image/svg+xml", "logo.png"],
+    ["application/pdf", "scan.jpg"],
+    ["image/x-icon", "favicon.png"],
+    ["video/x-matroska", "movie.mp4"],
+    ["application/zip", "photos.jpg"],
+    ["text/html", "photo.jpg"],
+    ["application/xml", "photo.jpg"],
+    ["multipart/x-mixed-replace", "cam.jpg"],
+  ]) {
+    assert.equal(Media.isAcceptedType(mime, name), false, `${mime} ${name}`);
+  }
+  for (const mime of ["", "application/octet-stream", "binary/octet-stream", "application/force-download", "APPLICATION/OCTET-STREAM; x=1"]) {
+    assert.equal(Media.isAcceptedType(mime, "photo.jpg"), true, mime);
+  }
+  // Common legacy spellings of accepted formats are still accepted.
+  assert.equal(Media.isAcceptedType("image/x-png", "a"), true);
+  assert.equal(Media.extensionForMime("image/x-png"), "png");
+});
+
+test("percent-decoded data: URLs keep astral characters intact (M5)", async () => {
+  const blob = Media.dataUrlToBlob("data:text/plain;charset=utf-8,😀%41é");
+  assert.deepEqual([...new Uint8Array(await blob.arrayBuffer())], [...Buffer.from("😀Aé", "utf8")]);
+  assert.equal(await blob.text(), "😀Aé");
+});
+
+test("dataUrlToBlob ignores the #fragment (M7)", async () => {
+  const b64 = Media.dataUrlToBlob("data:image/png;base64,iVBORw0KGgo=#frag");
+  assert.deepEqual(
+    [...new Uint8Array(await b64.arrayBuffer())],
+    [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a],
+  );
+  assert.equal(await Media.dataUrlToBlob("data:,hi#there").text(), "hi");
+  // A "#" before the comma ends the URL before its body.
+  assert.throws(() => Media.dataUrlToBlob("data:image/png#,AAAA"));
+});
+
+test("originPattern rejects IPv6 literals, which match patterns can't express (M8)", () => {
+  assert.equal(Media.originPattern("http://[::1]:8080/a.png"), null);
+  assert.equal(Media.originPattern("https://[2001:db8::1]/a.png"), null);
+  assert.equal(Media.originPattern("http://127.0.0.1/a.png"), "http://127.0.0.1/*");
+});
+
+test("dataUrlByteLength equals the decoded size without decoding", async () => {
+  for (const url of [
+    "data:image/png;base64,iVBORw0KGgo=",
+    "data:image/png;base64,iVBORw0KGgo",
+    "data:image/png;base64,iVBO%52w0K Ggo=",
+    "data:text/plain;charset=utf-8,a%20b%FF",
+    "data:text/plain,😀%41é%",
+    "data:,hi#ignored",
+    "data:,",
+  ]) {
+    const blob = Media.dataUrlToBlob(url);
+    assert.equal(Media.dataUrlByteLength(url), blob.size, url);
+  }
+  assert.throws(() => Media.dataUrlByteLength("https://x.example/a.png"));
+  assert.throws(() => Media.dataUrlByteLength("data:image/png;base64"));
+});
